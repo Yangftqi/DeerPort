@@ -1,0 +1,499 @@
+"""Dual-mode storage service: linked (Library Roots whitelist) + managed (Vault dedup), streaming, safe trash."""
+
+from __future__ import annotations
+
+import ipaddress
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session
+
+from deerport.config import Settings
+from deerport.domain.errors import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    SecurityBoundaryError,
+    ValidationError,
+)
+from deerport.infra.filesystem import (
+    compute_sha256_file,
+    guess_mime_type,
+    move_to_safe_trash,
+    open_path_on_host,
+    resolve_safe_path_under_root,
+    store_bytes_in_vault,
+)
+from deerport.infra.models import AuditLog, LibraryRoot, Node, NodeResource, Resource
+
+
+def _serialize_dt(value: Any) -> str | None:
+    if value is None:
+        return None
+    iso = value.isoformat()
+    return iso[:-6] + "Z" if iso.endswith("+00:00") else iso
+
+
+def is_loopback_ip(client_ip: str | None) -> bool:
+    if not client_ip:
+        return False
+    if client_ip in ("testclient", "localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(client_ip).is_loopback
+    except ValueError:
+        return False
+
+
+class StorageService:
+    """Manages Library Roots, dual-mode Resources, streaming resolution, and safe deletion."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.settings.ensure_directories()
+
+    # --- Library Roots ---
+
+    def list_roots(self, session: Session) -> list[dict[str, Any]]:
+        rows = session.scalars(select(LibraryRoot).order_by(LibraryRoot.name.asc())).all()
+        return [self.serialize_root(r) for r in rows]
+
+    def add_root(self, session: Session, *, name: str, abs_path: str) -> dict[str, Any]:
+        cleaned_name = name.strip()
+        if not cleaned_name:
+            raise ValidationError("Library root name must not be empty")
+        resolved = Path(abs_path).expanduser().resolve()
+        if not resolved.exists() or not resolved.is_dir():
+            raise ValidationError(f"Directory does not exist: {abs_path}")
+
+        existing = session.scalars(
+            select(LibraryRoot).where(
+                (LibraryRoot.name == cleaned_name) | (LibraryRoot.abs_path == str(resolved))
+            )
+        ).first()
+        if existing is not None:
+            raise ConflictError("A library root with the same name or path already exists")
+
+        row = LibraryRoot(name=cleaned_name, abs_path=str(resolved), enabled=True)
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        return self.serialize_root(row)
+
+    def delete_root(self, session: Session, root_id: str) -> None:
+        row = session.get(LibraryRoot, root_id)
+        if row is None:
+            raise NotFoundError(f"Library root '{root_id}' not found")
+        session.delete(row)
+        session.commit()
+
+    def browse_root(
+        self, session: Session, root_id: str, rel_path: str = ""
+    ) -> dict[str, Any]:
+        root = self._get_enabled_root(session, root_id)
+        target_dir, norm_rel = resolve_safe_path_under_root(Path(root.abs_path), rel_path)
+        if not target_dir.is_dir():
+            raise ValidationError("Target path is not a directory")
+
+        entries: list[dict[str, Any]] = []
+        root_real = Path(root.abs_path).resolve()
+        for child in sorted(target_dir.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+            try:
+                child_real = child.resolve()
+                if not child_real.is_relative_to(root_real):
+                    continue  # Never list symlinks escaping the root whitelist
+                child_rel = child_real.relative_to(root_real).as_posix()
+                stat = child_real.stat()
+                entries.append(
+                    {
+                        "name": child.name,
+                        "rel_path": child_rel,
+                        "is_dir": child_real.is_dir(),
+                        "size_bytes": 0 if child_real.is_dir() else stat.st_size,
+                        "mime_type": None if child_real.is_dir() else guess_mime_type(child.name),
+                    }
+                )
+            except OSError:
+                continue
+
+        return {
+            "root_id": root.id,
+            "root_name": root.name,
+            "rel_path": norm_rel,
+            "entries": entries,
+        }
+
+    def serialize_root(self, row: LibraryRoot) -> dict[str, Any]:
+        path_exists = Path(row.abs_path).exists()
+        return {
+            "id": row.id,
+            "name": row.name,
+            "enabled": row.enabled,
+            "online": path_exists,
+            "created_at_utc": _serialize_dt(row.created_at_utc),
+        }
+
+    def _get_enabled_root(self, session: Session, root_id: str) -> LibraryRoot:
+        root = session.get(LibraryRoot, root_id)
+        if root is None:
+            raise NotFoundError(f"Library root '{root_id}' not found")
+        if not root.enabled:
+            raise ForbiddenError(f"Library root '{root.name}' is disabled")
+        return root
+
+    # --- Linked & Managed Resources ---
+
+    def link_local_file(
+        self,
+        session: Session,
+        *,
+        root_id: str,
+        rel_path: str,
+        node_id: str | None = None,
+        role: str = "primary",
+    ) -> dict[str, Any]:
+        root = self._get_enabled_root(session, root_id)
+        abs_file, norm_rel = resolve_safe_path_under_root(Path(root.abs_path), rel_path)
+        if not abs_file.exists() or not abs_file.is_file():
+            raise NotFoundError(f"File not found inside library root: {rel_path}")
+
+        existing = session.scalars(
+            select(Resource).where(
+                Resource.storage_mode == "linked",
+                Resource.root_id == root.id,
+                Resource.normalized_rel_path == norm_rel,
+            )
+        ).first()
+
+        if existing is None:
+            sha_hex = compute_sha256_file(abs_file)
+            stat = abs_file.stat()
+            resource = Resource(
+                storage_mode="linked",
+                root_id=root.id,
+                normalized_rel_path=norm_rel,
+                display_name=abs_file.name,
+                sha256=sha_hex,
+                mime_type=guess_mime_type(abs_file.name),
+                size_bytes=stat.st_size,
+                availability="available",
+                parsed_metadata_json={},
+            )
+            session.add(resource)
+            session.flush()
+        else:
+            existing.availability = "available"
+            existing.size_bytes = abs_file.stat().st_size
+            resource = existing
+
+        if node_id:
+            self._attach_resource_internal(session, node_id, resource.id, role=role)
+
+        session.commit()
+        session.refresh(resource)
+        return self.serialize_resource(resource)
+
+    def upload_managed_file(
+        self,
+        session: Session,
+        *,
+        file_stream: Any,
+        filename: str,
+        content_type: str | None = None,
+        node_id: str | None = None,
+        role: str = "primary",
+    ) -> dict[str, Any]:
+        safe_name = Path(filename or "upload.bin").name
+        sha_hex, rel_path, size_bytes, _abs_path = store_bytes_in_vault(
+            self.settings.resolved_vault_dir(),
+            file_stream,
+            safe_name,
+            max_bytes=self.settings.max_upload_bytes,
+        )
+
+        # Deduplicate existing managed resource record if identical SHA-256 already exists
+        existing = session.scalars(
+            select(Resource).where(
+                Resource.storage_mode == "managed",
+                Resource.sha256 == sha_hex,
+            )
+        ).first()
+
+        deduplicated = False
+        if existing is not None:
+            resource = existing
+            resource.availability = "available"
+            deduplicated = True
+        else:
+            mime = content_type if content_type and content_type != "application/octet-stream" else guess_mime_type(safe_name)
+            resource = Resource(
+                storage_mode="managed",
+                root_id=None,
+                normalized_rel_path=rel_path,
+                display_name=safe_name,
+                sha256=sha_hex,
+                mime_type=mime,
+                size_bytes=size_bytes,
+                availability="available",
+                parsed_metadata_json={},
+            )
+            session.add(resource)
+            session.flush()
+
+        if node_id:
+            self._attach_resource_internal(session, node_id, resource.id, role=role)
+
+        session.commit()
+        session.refresh(resource)
+        data = self.serialize_resource(resource)
+        data["deduplicated"] = deduplicated
+        return data
+
+    def _attach_resource_internal(
+        self, session: Session, node_id: str, resource_id: str, *, role: str = "primary"
+    ) -> None:
+        if session.get(Node, node_id) is None:
+            raise NotFoundError(f"Node '{node_id}' not found")
+        if session.get(Resource, resource_id) is None:
+            raise NotFoundError(f"Resource '{resource_id}' not found")
+        existing = session.get(NodeResource, (node_id, resource_id))
+        if existing is None:
+            count = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(NodeResource)
+                    .where(NodeResource.node_id == node_id)
+                )
+                or 0
+            )
+            session.add(
+                NodeResource(
+                    node_id=node_id,
+                    resource_id=resource_id,
+                    role=role,
+                    sort_order=count,
+                )
+            )
+        else:
+            existing.role = role
+
+    def attach_resource(
+        self, session: Session, *, node_id: str, resource_id: str, role: str = "primary"
+    ) -> dict[str, Any]:
+        self._attach_resource_internal(session, node_id, resource_id, role=role)
+        session.commit()
+        res = session.get(Resource, resource_id)
+        assert res is not None
+        return self.serialize_resource(res)
+
+    def detach_resource(self, session: Session, *, node_id: str, resource_id: str) -> None:
+        session.execute(
+            delete(NodeResource).where(
+                NodeResource.node_id == node_id,
+                NodeResource.resource_id == resource_id,
+            )
+        )
+        session.commit()
+
+    def list_resources(self, session: Session, *, limit: int = 100) -> list[dict[str, Any]]:
+        rows = session.scalars(
+            select(Resource).order_by(Resource.created_at_utc.desc()).limit(limit)
+        ).all()
+        return [self.serialize_resource(r) for r in rows]
+
+    def get_resource(self, session: Session, resource_id: str) -> Resource:
+        res = session.get(Resource, resource_id)
+        if res is None:
+            raise NotFoundError(f"Resource '{resource_id}' not found")
+        return res
+
+    def resolve_resource_file(self, session: Session, resource_id: str) -> tuple[Resource, Path]:
+        """Resolve a Resource to a validated local Path (internal server use only)."""
+        res = self.get_resource(session, resource_id)
+        if res.storage_mode == "managed":
+            vault_root = self.settings.resolved_vault_dir()
+            abs_path, _ = resolve_safe_path_under_root(vault_root, res.normalized_rel_path)
+            if not abs_path.exists():
+                res.availability = "missing"
+                session.commit()
+                raise NotFoundError("Managed file is missing from vault")
+            return res, abs_path
+
+        if res.storage_mode == "linked":
+            if not res.root_id:
+                res.availability = "offline_root"
+                session.commit()
+                raise NotFoundError("Linked resource has no associated library root")
+            root = session.get(LibraryRoot, res.root_id)
+            if root is None or not root.enabled or not Path(root.abs_path).exists():
+                res.availability = "offline_root"
+                session.commit()
+                raise NotFoundError("Library root is offline or disabled")
+            abs_path, _ = resolve_safe_path_under_root(Path(root.abs_path), res.normalized_rel_path)
+            if not abs_path.exists():
+                res.availability = "missing"
+                session.commit()
+                raise NotFoundError("Linked file is missing on disk")
+            return res, abs_path
+
+        raise ValidationError(f"Unsupported storage_mode '{res.storage_mode}'")
+
+    def update_resource_metadata(
+        self,
+        session: Session,
+        resource_id: str,
+        *,
+        parsed_metadata: dict[str, Any],
+        thumbnail_rel_path: str | None = None,
+    ) -> dict[str, Any]:
+        res = self.get_resource(session, resource_id)
+        merged = dict(res.parsed_metadata_json or {})
+        merged.update(parsed_metadata)
+        res.parsed_metadata_json = merged
+        if thumbnail_rel_path is not None:
+            res.thumbnail_rel_path = thumbnail_rel_path
+        session.commit()
+        session.refresh(res)
+        return self.serialize_resource(res)
+
+    def resolve_thumbnail_path(self, session: Session, resource_id: str) -> Path:
+        res = self.get_resource(session, resource_id)
+        if not res.thumbnail_rel_path:
+            raise NotFoundError("Resource has no thumbnail")
+        abs_path, _ = resolve_safe_path_under_root(
+            self.settings.resolved_thumbs_dir(), res.thumbnail_rel_path
+        )
+        if not abs_path.exists():
+            raise NotFoundError("Thumbnail file missing")
+        return abs_path
+
+    # --- Safe Deletion & Host Open ---
+
+    def preview_delete_resource(self, session: Session, resource_id: str) -> dict[str, Any]:
+        res = self.get_resource(session, resource_id)
+        nodes = session.scalars(
+            select(Node)
+            .join(NodeResource, NodeResource.node_id == Node.id)
+            .where(NodeResource.resource_id == res.id)
+        ).all()
+        return {
+            "resource_id": res.id,
+            "display_name": res.display_name,
+            "storage_mode": res.storage_mode,
+            "size_bytes": res.size_bytes,
+            "shared_node_count": len(nodes),
+            "referencing_nodes": [{"id": n.id, "title": n.title} for n in nodes],
+        }
+
+    def delete_resource(
+        self,
+        session: Session,
+        resource_id: str,
+        *,
+        delete_physical_file: bool = False,
+        confirmed: bool = False,
+        acknowledge_shared: bool = False,
+        actor_type: str = "user",
+        actor_id: str = "owner",
+    ) -> dict[str, Any]:
+        res = self.get_resource(session, resource_id)
+        preview = self.preview_delete_resource(session, resource_id)
+
+        if delete_physical_file:
+            # Hard security redline: AI / token / plugin can NEVER physically delete files
+            if actor_type != "user":
+                raise SecurityBoundaryError(
+                    "Physical file deletion is strictly restricted to interactive human confirmation",
+                    code="PHYSICAL_DELETE_FORBIDDEN_FOR_NON_USER",
+                )
+            if not confirmed:
+                raise ValidationError(
+                    "Physical file deletion requires explicit confirmed=true",
+                    code="CONFIRMATION_REQUIRED",
+                )
+            if preview["shared_node_count"] > 1 and not acknowledge_shared:
+                raise ConflictError(
+                    "Resource is shared across multiple nodes; set acknowledge_shared=true to proceed",
+                    code="SHARED_RESOURCE_ACK_REQUIRED",
+                    details=preview,
+                )
+
+        trash_location: str | None = None
+        if delete_physical_file:
+            other_refs = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(Resource)
+                    .where(
+                        Resource.id != res.id,
+                        Resource.storage_mode == res.storage_mode,
+                        Resource.normalized_rel_path == res.normalized_rel_path,
+                    )
+                )
+                or 0
+            )
+            if other_refs == 0:
+                _, abs_path = self.resolve_resource_file(session, res.id)
+                trash_location = move_to_safe_trash(
+                    abs_path,
+                    self.settings.resolved_trash_dir(),
+                    prefer_os_recycle=False,
+                )
+
+        before = self.serialize_resource(res)
+        session.add(
+            AuditLog(
+                actor_type=actor_type,
+                actor_id=actor_id,
+                action="resource.delete_physical" if delete_physical_file else "resource.unlink",
+                entity_type="resource",
+                entity_id=res.id,
+                before_snapshot_json=before,
+                after_snapshot_json={"trash_location": trash_location} if trash_location else None,
+            )
+        )
+        session.delete(res)
+        session.commit()
+
+        return {
+            "deleted_resource_id": resource_id,
+            "physical_deleted": delete_physical_file,
+            "trash_location": trash_location,
+        }
+
+    def host_open_resource(
+        self,
+        session: Session,
+        resource_id: str,
+        *,
+        client_ip: str | None,
+        reveal_in_folder: bool = False,
+    ) -> dict[str, Any]:
+        if not self.settings.allow_host_open:
+            raise ForbiddenError("Host-open capability is disabled in configuration")
+        if not is_loopback_ip(client_ip):
+            raise ForbiddenError(
+                "Host-open capability is strictly limited to loopback access on the host machine",
+                code="HOST_OPEN_LOOPBACK_ONLY",
+            )
+        res, abs_path = self.resolve_resource_file(session, resource_id)
+        open_path_on_host(abs_path, reveal_in_folder=reveal_in_folder)
+        return {"status": "opened", "resource_id": res.id, "reveal_in_folder": reveal_in_folder}
+
+    def serialize_resource(self, res: Resource) -> dict[str, Any]:
+        """Never exposes raw host absolute path."""
+        return {
+            "id": res.id,
+            "storage_mode": res.storage_mode,
+            "root_id": res.root_id,
+            "normalized_rel_path": res.normalized_rel_path,
+            "display_name": res.display_name,
+            "sha256": res.sha256,
+            "mime_type": res.mime_type,
+            "size_bytes": res.size_bytes,
+            "availability": res.availability,
+            "parsed_metadata": res.parsed_metadata_json or {},
+            "has_thumbnail": bool(res.thumbnail_rel_path),
+            "created_at_utc": _serialize_dt(res.created_at_utc),
+        }

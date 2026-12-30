@@ -1,46 +1,36 @@
-# 仓鼠盒（LMMDB / HamsterBox）
+# DeerPort (v2)
 
-本地优先的多媒体收藏管理工具。把散落在硬盘上的电子书、图片、音频、视频、游戏和模型文件整理成作品条目，用自定义标签和评分描述它们，并把评价导出成可分享的数据包。
+本地优先（Local-First）、支持局域网（LAN）跨设备访问、AI 原生与高度可扩展的通用知识与数字资产管理底座。
 
-## 当前阶段
+> 仓库演进自课程项目「仓鼠盒（HamsterBox）」（`fenghouyanchengwen/hamsterbox`），原课程终版基线 `1178dfb` 已通过标签 `v1-hamsterbox` 永久归档。
 
-Alpha 第一阶段：跑通「建条目 → 关联文件 → 打标签评分 → 检索」的最小链路。
+## 核心特性（Phase 1）
 
-## 技术栈
+- **本地优先 + 仅限局域网跨端访问**：默认监听 `127.0.0.1`，可显式开启受信任局域网（LAN）绑定与私网白名单，禁止暴露至公网；配合单一口令登录（HttpOnly Session Cookie）与分权 API Token。
+- **通用节点与双链模型（SQLite SSOT + FTS5）**：支持自定义 `NodeTypeSchema` 动态属性校验、Markdown 正文 `[[wiki-link]]` 自动双链同步、显式类型化关系、标签分类与全文搜索。
+- **双轨媒体存储与流式预览**：支持宿主机白名单根目录原位索引（`linked`）与网页/移动端上传托管去重（`managed` Vault）、RFC 7233 HTTP Range 音视频流式播放、可选本机系统程序打开，以及物理删除二次确认与安全回收站。
+- **读写一体化 MCP + 暂存收件箱安全边界**：基于官方 MCP Python SDK 同时支持 `Streamable HTTP`（局域网）与 `stdio`（本机）；AI 默认写入 `inbox` 草稿与 `Proposal` 待审提案，支持受信任 Token 直写与 `AuditLog` 回滚；物理删除硬红线严禁 AI 绕过。
+- **混合分层插件内核**：声明式 `manifest.json`、Python Capability SDK、异步事件总线与内置参考插件 `local_media_kit`（本地目录扫描 + 基础媒体元数据/缩略图提取）。
+- **React + TypeScript + Tailwind + PWA 前端**：支持桌面端与移动端自适应布局、节点工作台、在线媒体预览与上传、收件箱 Diff 审批与回滚、插件与 Token 设置中心。
 
-- 桌面容器：PyWebView
-- 后端：Python 3.12 + FastAPI + Uvicorn
-- 前端：Vue 3 + TypeScript + Vite
-- 数据：SQLite + SQLAlchemy 2 + Alembic
-- 测试：pytest + HTTPX + Playwright
-- 打包：PyInstaller
+## 架构文档
 
-## 目录结构
+详见 [docs/architecture.md](docs/architecture.md)。
 
-```
-backend/     FastAPI 应用、领域模型、数据访问、适配器和后台任务
-frontend/    Vue 3 + TypeScript + Vite 页面
-desktop/     PyWebView 桌面启动器
-tests/       接口、数据库和主流程测试
-docs/        架构、分享包规范和协作约定
-data/        运行时数据库与日志，不提交到仓库
-```
+## 本地开发与启动
 
-## 本地启动
-
-后端：
+### 1. 后端
 
 ```powershell
 cd backend
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8000
+python -m pip install -e ".[dev]"
+alembic upgrade head
+deerport serve --host 127.0.0.1 --port 8000
 ```
 
-访问 http://127.0.0.1:8000/api/health ，应返回 `{"status":"ok"}`。
+或使用 `deploy/start-local.ps1` 一键启动本地服务。
 
-前端：
+### 2. 前端
 
 ```powershell
 cd frontend
@@ -48,40 +38,30 @@ npm install
 npm run dev
 ```
 
-桌面窗口（先构建前端）：
+生产构建（构建后可由后端单端口直接托管）：
 
 ```powershell
 cd frontend
 npm run build
-cd ..
-python desktop/launcher.py
 ```
 
-## 八人分工
+### 3. 本地 stdio MCP Server
 
-| 成员 | 主线 | 主要目录 |
-|---|---|---|
-| 成员一 | 数据与存储 | `backend/app/db/`、`backend/migrations/` |
-| 成员二 | 条目与资源 | `backend/app/api/`、`backend/app/application/` |
-| 成员三（张亦弛） | 标签与评分 | `backend/app/application/` |
-| 成员四 | 检索与展示 | `backend/app/application/`、`frontend/src/` |
-| 成员五 | 分享包 | `backend/app/application/`、`docs/share-package-spec.md` |
-| 成员六 | 界面与交互 | `frontend/src/` |
-| 成员七 | 扩展与适配 | `backend/app/adapters/` |
-| 成员八 | 质量与发布 | `tests/`、`.github/`、`desktop/` |
+```powershell
+deerport mcp-stdio
+```
 
-## 协作约定
+## 测试与检查
 
-- `main` 始终可运行，禁止直接推送。
-- 分支命名：`feature/<模块>-<简述>`、`fix/<模块>-<简述>`、`docs/<文件名>`。
-- 提交格式：`feat: 说明 (#12)`、`fix: 说明 (#13)`、`docs: 说明`。
-- 每个 PR 关联一个 Issue，至少一名其他成员评审，统一 Squash merge。
+```powershell
+# 后端测试与代码检查
+cd backend
+pytest -q
+ruff check src tests
 
-详见 [docs/branching.md](docs/branching.md)。
-
-## 文档
-
-- [技术架构](docs/architecture.md)
-- [本地只读 MCP 服务](docs/local-mcp.md)
-- [分支与提交规范](docs/branching.md)
-- [会议记录模板](docs/meetings/README.md)
+# 前端类型检查、单元测试与生产构建
+cd frontend
+npm run typecheck
+npm test
+npm run build
+```

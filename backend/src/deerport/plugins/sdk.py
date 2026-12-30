@@ -1,0 +1,206 @@
+"""Python Capability SDK and external process/MCP bridge abstractions."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from deerport.domain.errors import ForbiddenError
+from deerport.infra.db import Database
+from deerport.infra.models import LibraryRoot, PluginConfig
+from deerport.services.node_service import NodeService
+from deerport.services.proposal_service import ProposalService
+from deerport.services.storage_service import StorageService
+
+
+class PluginContext:
+    """Permission-scoped capability facade injected into each plugin."""
+
+    def __init__(
+        self,
+        *,
+        plugin_id: str,
+        permissions: set[str],
+        db: Database,
+        node_service: NodeService,
+        storage_service: StorageService,
+        proposal_service: ProposalService,
+        register_capability: Callable[[str, str, Any], None],
+        register_hook: Callable[[str, Callable[[dict[str, Any]], Any], int], None],
+        emit_event: Callable[[str, dict[str, Any]], Any],
+    ) -> None:
+        self.plugin_id = plugin_id
+        self.permissions = frozenset(permissions)
+        self._db = db
+        self._node_service = node_service
+        self._storage_service = storage_service
+        self._proposal_service = proposal_service
+        self._register_capability = register_capability
+        self._register_hook = register_hook
+        self._emit_event = emit_event
+
+    def _require(self, perm: str) -> None:
+        if perm not in self.permissions:
+            raise ForbiddenError(
+                f"Plugin '{self.plugin_id}' lacks required permission '{perm}'",
+                code="PLUGIN_PERMISSION_DENIED",
+            )
+
+    def register_importer(self, capability_id: str, fn: Callable[..., Any]) -> None:
+        self._register_capability("importer", capability_id, fn)
+
+    def register_adapter(self, capability_id: str, fn: Callable[..., Any]) -> None:
+        self._register_capability("adapter", capability_id, fn)
+
+    def register_scraper(self, capability_id: str, fn: Callable[..., Any]) -> None:
+        self._register_capability("scraper", capability_id, fn)
+
+    def on_event(
+        self, event_name: str, handler: Callable[[dict[str, Any]], Any], *, priority: int = 50
+    ) -> None:
+        perm = f"events:subscribe:{event_name}"
+        self._require(perm)
+        self._register_hook(event_name, handler, priority)
+
+    def get_config(self) -> dict[str, Any]:
+        with self._db.session() as session:
+            row = session.get(PluginConfig, self.plugin_id)
+            return dict(row.config_json) if row and row.config_json else {}
+
+    def get_thumbs_dir(self) -> Path:
+        return self._db.settings.resolved_thumbs_dir()
+
+    def list_library_roots(self) -> list[dict[str, Any]]:
+        self._require("fs:read_library_roots")
+        with self._db.session() as session:
+            return self._storage_service.list_roots(session)
+
+    def get_library_root_path(self, root_id: str) -> Path:
+        self._require("fs:read_library_roots")
+        with self._db.session() as session:
+            root = session.get(LibraryRoot, root_id)
+            if root is None or not root.enabled:
+                raise ForbiddenError(f"Library root '{root_id}' unavailable")
+            return Path(root.abs_path).resolve()
+
+    def resolve_resource_path(self, resource_id: str) -> tuple[dict[str, Any], Path]:
+        self._require("fs:read_library_roots")
+        with self._db.session() as session:
+            res, abs_path = self._storage_service.resolve_resource_file(session, resource_id)
+            return self._storage_service.serialize_resource(res), abs_path
+
+    def link_local_file(
+        self, *, root_id: str, rel_path: str, node_id: str | None = None, role: str = "primary"
+    ) -> dict[str, Any]:
+        self._require("fs:read_library_roots")
+        with self._db.session() as session:
+            return self._storage_service.link_local_file(
+                session, root_id=root_id, rel_path=rel_path, node_id=node_id, role=role
+            )
+
+    def update_resource_metadata(
+        self,
+        resource_id: str,
+        *,
+        parsed_metadata: dict[str, Any],
+        thumbnail_rel_path: str | None = None,
+    ) -> dict[str, Any]:
+        self._require("resources:update_metadata")
+        with self._db.session() as session:
+            return self._storage_service.update_resource_metadata(
+                session,
+                resource_id,
+                parsed_metadata=parsed_metadata,
+                thumbnail_rel_path=thumbnail_rel_path,
+            )
+
+    def create_inbox_node(
+        self,
+        *,
+        type_key: str,
+        title: str,
+        summary: str = "",
+        markdown_body: str = "",
+        properties: dict[str, Any] | None = None,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Plugins can only create staged `inbox` drafts (never directly active without approval)."""
+        self._require("proposals:create")
+        with self._db.session() as session:
+            return self._node_service.create_node(
+                session,
+                type_key=type_key,
+                title=title,
+                summary=summary,
+                markdown_body=markdown_body,
+                properties=properties or {},
+                lifecycle_state="inbox",
+                tags=tags,
+                actor_type="plugin",
+                actor_id=self.plugin_id,
+            )
+
+    def propose_node_update(
+        self,
+        *,
+        target_node_id: str,
+        payload: dict[str, Any],
+        rationale: str = "",
+    ) -> dict[str, Any]:
+        self._require("proposals:create")
+        with self._db.session() as session:
+            return self._proposal_service.create_proposal(
+                session,
+                action_type="update_node",
+                target_node_id=target_node_id,
+                payload=payload,
+                source_actor=f"plugin:{self.plugin_id}",
+                rationale=rationale,
+            )
+
+    async def emit(self, event_name: str, payload: dict[str, Any]) -> Any:
+        return await self._emit_event(event_name, payload)
+
+
+class ExternalBridgeAdapter(ABC):
+    """Abstract bridge protocol reserved for subprocess_rpc and mcp_bridge plugins (Phase 2/3)."""
+
+    @abstractmethod
+    async def health_check(self) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def invoke(self, capability_id: str, params: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+class SubprocessRpcBridge(ExternalBridgeAdapter):
+    """Reserved JSON-RPC over stdio bridge for isolated non-Python plugins."""
+
+    def __init__(self, command: list[str]) -> None:
+        self.command = command
+
+    async def health_check(self) -> bool:
+        return False
+
+    async def invoke(self, capability_id: str, params: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError(
+            "subprocess_rpc runtime bridge is scheduled for Phase 2/3"
+        )
+
+
+class McpServerBridge(ExternalBridgeAdapter):
+    """Reserved bridge to mount external MCP servers as DeerPort plugin capabilities."""
+
+    def __init__(self, server_url: str) -> None:
+        self.server_url = server_url
+
+    async def health_check(self) -> bool:
+        return False
+
+    async def invoke(self, capability_id: str, params: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError(
+            "mcp_bridge runtime bridge is scheduled for Phase 2/3"
+        )

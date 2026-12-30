@@ -1,0 +1,383 @@
+"""Proposal staging inbox, approval workflow, and AuditLog rollback service."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from deerport.domain.errors import ConflictError, NotFoundError, ValidationError
+from deerport.domain.schema_validator import validate_properties_against_schema
+from deerport.infra.models import AuditLog, Node, NodeLink, Proposal, utc_now
+from deerport.services.node_service import NodeService
+
+VALID_PROPOSAL_ACTIONS = {"create_node", "update_node", "create_link", "attach_tags"}
+
+
+def _serialize_dt(value: Any) -> str | None:
+    if value is None:
+        return None
+    iso = value.isoformat()
+    return iso[:-6] + "Z" if iso.endswith("+00:00") else iso
+
+
+class ProposalService:
+    """Handles AI/automation proposals, field-level diffs, human approval, and AuditLog rollback."""
+
+    def __init__(self, node_service: NodeService) -> None:
+        self.node_service = node_service
+
+    def create_proposal(
+        self,
+        session: Session,
+        *,
+        action_type: str,
+        payload: dict[str, Any],
+        source_actor: str,
+        rationale: str = "",
+        target_node_id: str | None = None,
+    ) -> dict[str, Any]:
+        if action_type not in VALID_PROPOSAL_ACTIONS:
+            raise ValidationError(
+                f"Unsupported proposal action_type '{action_type}'",
+                details={"allowed": sorted(VALID_PROPOSAL_ACTIONS)},
+            )
+
+        diff_preview: dict[str, Any] = {}
+
+        if action_type == "create_node":
+            type_key = str(payload.get("type_key", "item"))
+            title = str(payload.get("title", "")).strip()
+            if not title:
+                raise ValidationError("create_node proposal requires non-empty 'title'")
+            schema = self.node_service.get_schema(session, type_key)
+            validate_properties_against_schema(
+                payload.get("properties") or {}, schema.fields_schema_json or {}
+            )
+            diff_preview = {"before": None, "after": payload}
+
+        elif action_type == "update_node":
+            if not target_node_id:
+                raise ValidationError("update_node proposal requires target_node_id")
+            node = session.get(Node, target_node_id)
+            if node is None:
+                raise NotFoundError(f"Target node '{target_node_id}' not found")
+            before = self.node_service.node_snapshot(session, node)
+            target_type = payload.get("type_key") or node.type_key
+            schema = self.node_service.get_schema(session, target_type)
+            if "properties" in payload and payload["properties"] is not None:
+                merged = dict(node.properties_json or {})
+                merged.update(payload["properties"])
+                validate_properties_against_schema(merged, schema.fields_schema_json or {})
+            diff_preview = self._compute_update_diff(before, payload)
+
+        elif action_type == "create_link":
+            src_id = payload.get("source_node_id") or target_node_id
+            dst_id = payload.get("target_node_id")
+            if not src_id or not dst_id:
+                raise ValidationError("create_link proposal requires source_node_id and target_node_id")
+            if src_id == dst_id:
+                raise ValidationError("Cannot propose self-link")
+            src = session.get(Node, src_id)
+            dst = session.get(Node, dst_id)
+            if src is None or dst is None:
+                raise NotFoundError("Source or target node does not exist")
+            target_node_id = src_id
+            diff_preview = {
+                "link": {
+                    "source_node_id": src.id,
+                    "source_title": src.title,
+                    "target_node_id": dst.id,
+                    "target_title": dst.title,
+                    "relation_type": payload.get("relation_type", "related"),
+                }
+            }
+
+        elif action_type == "attach_tags":
+            if not target_node_id:
+                raise ValidationError("attach_tags proposal requires target_node_id")
+            node = session.get(Node, target_node_id)
+            if node is None:
+                raise NotFoundError(f"Target node '{target_node_id}' not found")
+            tags = payload.get("tags")
+            if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+                raise ValidationError("attach_tags proposal requires 'tags' list of strings")
+            before = self.node_service.node_snapshot(session, node)
+            merged_tags = sorted(set(before["tag_names"]) | {t.strip() for t in tags if t.strip()})
+            diff_preview = {"tags": {"before": before["tag_names"], "after": merged_tags}}
+
+        row = Proposal(
+            action_type=action_type,
+            target_node_id=target_node_id,
+            payload_json=payload,
+            diff_preview_json=diff_preview,
+            status="pending",
+            source_actor=source_actor,
+            rationale=rationale or "",
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        return self.serialize_proposal(row)
+
+    @staticmethod
+    def _compute_update_diff(before: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        changes: dict[str, Any] = {}
+        for field in ("title", "summary", "markdown_body", "type_key", "lifecycle_state"):
+            if field in payload and payload[field] is not None and payload[field] != before.get(field):
+                changes[field] = {"before": before.get(field), "after": payload[field]}
+        if "properties" in payload and payload["properties"] is not None:
+            before_props = dict(before.get("properties") or {})
+            after_props = dict(before_props)
+            after_props.update(payload["properties"])
+            if after_props != before_props:
+                changes["properties"] = {"before": before_props, "after": after_props}
+        if "tags" in payload and payload["tags"] is not None:
+            changes["tags"] = {"before": before.get("tag_names", []), "after": payload["tags"]}
+        if "add_tags" in payload and payload["add_tags"]:
+            after_tags = sorted(set(before.get("tag_names", [])) | set(payload["add_tags"]))
+            changes["tags"] = {"before": before.get("tag_names", []), "after": after_tags}
+        if "tag_ratings" in payload and payload["tag_ratings"]:
+            changes["tag_ratings"] = {
+                "before": before.get("tag_ratings", []),
+                "after": payload["tag_ratings"],
+            }
+        return changes
+
+    def list_proposals(
+        self, session: Session, *, status: str | None = "pending", limit: int = 100
+    ) -> list[dict[str, Any]]:
+        stmt = select(Proposal).order_by(Proposal.created_at_utc.desc()).limit(limit)
+        if status and status != "all":
+            stmt = stmt.where(Proposal.status == status)
+        rows = session.scalars(stmt).all()
+        return [self.serialize_proposal(r) for r in rows]
+
+    def approve_proposal(
+        self, session: Session, proposal_id: str, *, reviewer: str = "owner"
+    ) -> dict[str, Any]:
+        prop = session.get(Proposal, proposal_id)
+        if prop is None:
+            raise NotFoundError(f"Proposal '{proposal_id}' not found")
+        if prop.status != "pending":
+            raise ConflictError(f"Proposal is already '{prop.status}'")
+
+        payload = prop.payload_json or {}
+        applied_result: dict[str, Any] = {}
+
+        if prop.action_type == "create_node":
+            applied_result = self.node_service.create_node(
+                session,
+                type_key=payload.get("type_key", "item"),
+                title=payload["title"],
+                summary=payload.get("summary", ""),
+                markdown_body=payload.get("markdown_body", ""),
+                properties=payload.get("properties") or {},
+                lifecycle_state=payload.get("lifecycle_state", "active"),
+                tags=payload.get("tags"),
+                tag_ratings=payload.get("tag_ratings"),
+                actor_type="user",
+                actor_id=reviewer,
+                proposal_id=prop.id,
+            )
+            prop.target_node_id = applied_result["id"]
+
+        elif prop.action_type == "update_node":
+            if not prop.target_node_id:
+                raise ValidationError("Proposal missing target_node_id")
+            applied_result = self.node_service.update_node(
+                session,
+                prop.target_node_id,
+                type_key=payload.get("type_key"),
+                title=payload.get("title"),
+                summary=payload.get("summary"),
+                markdown_body=payload.get("markdown_body"),
+                properties=payload.get("properties"),
+                merge_properties=True,
+                lifecycle_state=payload.get("lifecycle_state"),
+                tags=payload.get("tags"),
+                add_tags=payload.get("add_tags"),
+                tag_ratings=payload.get("tag_ratings"),
+                actor_type="user",
+                actor_id=reviewer,
+                proposal_id=prop.id,
+            )
+
+        elif prop.action_type == "create_link":
+            src_id = payload.get("source_node_id") or prop.target_node_id
+            dst_id = payload["target_node_id"]
+            applied_result = self.node_service.create_link(
+                session,
+                source_node_id=src_id,
+                target_node_id=dst_id,
+                relation_type=payload.get("relation_type", "related"),
+                metadata=payload.get("metadata") or {},
+                origin="ai_proposal",
+                actor_type="user",
+                actor_id=reviewer,
+                proposal_id=prop.id,
+            )
+
+        elif prop.action_type == "attach_tags":
+            if not prop.target_node_id:
+                raise ValidationError("Proposal missing target_node_id")
+            applied_result = self.node_service.update_node(
+                session,
+                prop.target_node_id,
+                add_tags=payload.get("tags") or [],
+                actor_type="user",
+                actor_id=reviewer,
+                proposal_id=prop.id,
+            )
+
+        prop.status = "approved"
+        prop.reviewed_at_utc = utc_now()
+        session.commit()
+        session.refresh(prop)
+        out = self.serialize_proposal(prop)
+        out["applied_result"] = applied_result
+        return out
+
+    def batch_approve_proposals(
+        self, session: Session, proposal_ids: list[str], *, reviewer: str = "owner"
+    ) -> dict[str, Any]:
+        approved: list[str] = []
+        failed: list[dict[str, str]] = []
+        for pid in proposal_ids:
+            try:
+                self.approve_proposal(session, pid, reviewer=reviewer)
+                approved.append(pid)
+            except Exception as exc:
+                session.rollback()
+                failed.append({"proposal_id": pid, "error": str(exc)})
+        return {"approved": approved, "failed": failed}
+
+    def reject_proposal(
+        self, session: Session, proposal_id: str, *, reviewer: str = "owner"
+    ) -> dict[str, Any]:
+        prop = session.get(Proposal, proposal_id)
+        if prop is None:
+            raise NotFoundError(f"Proposal '{proposal_id}' not found")
+        if prop.status != "pending":
+            raise ConflictError(f"Proposal is already '{prop.status}'")
+        prop.status = "rejected"
+        prop.reviewed_at_utc = utc_now()
+        session.add(
+            AuditLog(
+                actor_type="user",
+                actor_id=reviewer,
+                action="proposal.reject",
+                entity_type="proposal",
+                entity_id=prop.id,
+                before_snapshot_json={"status": "pending"},
+                after_snapshot_json={"status": "rejected"},
+                proposal_id=prop.id,
+            )
+        )
+        session.commit()
+        session.refresh(prop)
+        return self.serialize_proposal(prop)
+
+    # --- AuditLog & Rollback ---
+
+    def list_audit_logs(
+        self, session: Session, *, entity_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        stmt = select(AuditLog).order_by(AuditLog.created_at_utc.desc()).limit(limit)
+        if entity_id:
+            stmt = stmt.where(AuditLog.entity_id == entity_id)
+        rows = session.scalars(stmt).all()
+        return [self.serialize_audit(r) for r in rows]
+
+    def rollback_audit_log(
+        self, session: Session, audit_id: str, *, actor_id: str = "owner"
+    ) -> dict[str, Any]:
+        log = session.get(AuditLog, audit_id)
+        if log is None:
+            raise NotFoundError(f"AuditLog '{audit_id}' not found")
+
+        if log.entity_type == "node" and log.action == "node.update":
+            before = log.before_snapshot_json
+            if not before:
+                raise ValidationError("Audit log has no before_snapshot to restore")
+            restored = self.node_service.update_node(
+                session,
+                log.entity_id,
+                type_key=before["type_key"],
+                title=before["title"],
+                summary=before["summary"],
+                markdown_body=before["markdown_body"],
+                properties=before.get("properties") or {},
+                merge_properties=False,
+                lifecycle_state=before["lifecycle_state"],
+                cover_resource_id=before.get("cover_resource_id"),
+                clear_cover=before.get("cover_resource_id") is None,
+                tag_ratings=before.get("tag_ratings")
+                if "tag_ratings" in before
+                else [{"name": n, "rating": None} for n in before.get("tag_names", [])],
+                replace_tag_ratings=True,
+                actor_type="user",
+                actor_id=f"rollback:{actor_id}",
+            )
+            return {"rolled_back_audit_id": audit_id, "action": "restored_node", "node": restored}
+
+        if log.entity_type == "node" and log.action == "node.create":
+            self.node_service.delete_node(
+                session,
+                log.entity_id,
+                actor_type="user",
+                actor_id=f"rollback:{actor_id}",
+            )
+            return {"rolled_back_audit_id": audit_id, "action": "deleted_created_node", "entity_id": log.entity_id}
+
+        if log.entity_type == "node_link" and log.action == "link.create":
+            link = session.get(NodeLink, log.entity_id)
+            if link is None:
+                raise NotFoundError("Link already deleted")
+            session.delete(link)
+            session.add(
+                AuditLog(
+                    actor_type="user",
+                    actor_id=f"rollback:{actor_id}",
+                    action="link.rollback_delete",
+                    entity_type="node_link",
+                    entity_id=log.entity_id,
+                    before_snapshot_json=log.after_snapshot_json,
+                    after_snapshot_json=None,
+                )
+            )
+            session.commit()
+            return {"rolled_back_audit_id": audit_id, "action": "deleted_created_link", "entity_id": log.entity_id}
+
+        raise ValidationError(
+            f"Rollback is not supported for action '{log.action}' on '{log.entity_type}'"
+        )
+
+    def serialize_proposal(self, row: Proposal) -> dict[str, Any]:
+        return {
+            "id": row.id,
+            "action_type": row.action_type,
+            "target_node_id": row.target_node_id,
+            "payload": row.payload_json,
+            "diff_preview": row.diff_preview_json,
+            "status": row.status,
+            "source_actor": row.source_actor,
+            "rationale": row.rationale,
+            "created_at_utc": _serialize_dt(row.created_at_utc),
+            "reviewed_at_utc": _serialize_dt(row.reviewed_at_utc),
+        }
+
+    def serialize_audit(self, row: AuditLog) -> dict[str, Any]:
+        return {
+            "id": row.id,
+            "actor_type": row.actor_type,
+            "actor_id": row.actor_id,
+            "action": row.action,
+            "entity_type": row.entity_type,
+            "entity_id": row.entity_id,
+            "before_snapshot": row.before_snapshot_json,
+            "after_snapshot": row.after_snapshot_json,
+            "proposal_id": row.proposal_id,
+            "created_at_utc": _serialize_dt(row.created_at_utc),
+        }
