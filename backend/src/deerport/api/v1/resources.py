@@ -139,7 +139,7 @@ async def upload_managed_file(
     file: UploadFile = File(...),
     node_id: str | None = Form(default=None),
     role: str = Form(default="primary"),
-    _principal: Principal = Depends(require_scope("write:direct")),
+    principal: Principal = Depends(require_scope("write:direct")),
     container: AppContainer = Depends(get_container),
     session: Session = Depends(get_db_session),
 ) -> dict:
@@ -150,14 +150,26 @@ async def upload_managed_file(
         content_type=file.content_type,
         node_id=node_id,
         role=role,
+        auto_stage_inbox=True,
+        actor_type=principal.actor_type,
+        actor_id=principal.actor_id,
     )
     deduplicated = res.get("deduplicated", False)
+    inbox_node_id = res.get("inbox_node_id")
     await container.event_bus.publish_and_wait(
-        "resource.created", {"resource_id": res["id"], "node_id": node_id}
+        "resource.created",
+        {
+            "resource_id": res["id"],
+            "node_id": node_id or inbox_node_id,
+            "source": "upload",
+            "storage_mode": "managed",
+        },
     )
     refreshed = container.storage_service.get_resource(session, res["id"])
     out = container.storage_service.serialize_resource(refreshed)
     out["deduplicated"] = deduplicated
+    if inbox_node_id is not None:
+        out["inbox_node_id"] = inbox_node_id
     return out
 
 

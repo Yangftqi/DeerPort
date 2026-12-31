@@ -1,14 +1,25 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { Check, CheckCheck, History, Inbox, RotateCcw, X } from "lucide-react";
-import { api } from "@/lib/api";
+import { Check, CheckCheck, History, Inbox, RotateCcw, Upload, X } from "lucide-react";
+import { api, ApiError } from "@/lib/api";
 import { Badge, Button, Card } from "@/components/ui/primitives";
 
 export function InboxPage() {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<"proposals" | "drafts" | "audit">("proposals");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const rollbackReqIdRef = useRef(0);
+  const [rollbackConflict, setRollbackConflict] = useState<{
+    auditId: string;
+    entityId: string;
+    message: string;
+    destructiveDelete: boolean;
+    conflicts: Array<Record<string, unknown>>;
+  } | null>(null);
+  const [rollbackError, setRollbackError] = useState<string | null>(null);
+  const [uploadMsg, setUploadMsg] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   const proposalsQuery = useQuery({
     queryKey: ["proposals", "pending"],
@@ -61,10 +72,69 @@ export function InboxPage() {
   });
 
   const rollbackMutation = useMutation({
-    mutationFn: (auditId: string) => api.rollbackAuditLog(auditId),
-    onSuccess: () => {
+    mutationFn: (args: {
+      auditId: string;
+      entityId: string;
+      force?: boolean;
+      reqId: number;
+    }) => api.rollbackAuditLog(args.auditId, Boolean(args.force)),
+    onMutate: () => {
+      // Immediately clear stale confirmation state when starting any new rollback
+      setRollbackConflict(null);
+      setRollbackError(null);
+    },
+    onSuccess: (_data, vars) => {
+      if (vars.reqId !== rollbackReqIdRef.current) return;
+      setRollbackConflict(null);
+      setRollbackError(null);
       queryClient.invalidateQueries({ queryKey: ["nodes"] });
       queryClient.invalidateQueries({ queryKey: ["audit-logs"] });
+    },
+    onError: (err, vars) => {
+      if (vars.reqId !== rollbackReqIdRef.current) return;
+      if (err instanceof ApiError && err.code === "ROLLBACK_CONFLICT") {
+        setRollbackConflict({
+          auditId: vars.auditId,
+          entityId: String(err.details.entity_id ?? vars.entityId),
+          message: err.message,
+          destructiveDelete: Boolean(err.details.destructive_delete),
+          conflicts: Array.isArray(err.details.conflicts)
+            ? (err.details.conflicts as Array<Record<string, unknown>>)
+            : [],
+        });
+      } else {
+        setRollbackConflict(null);
+        setRollbackError(
+          err instanceof Error ? `回滚失败：${err.message}` : "回滚失败，请稍后重试"
+        );
+      }
+    },
+  });
+
+  const triggerRollback = (auditId: string, entityId: string, force = false) => {
+    const reqId = ++rollbackReqIdRef.current;
+    rollbackMutation.mutate({ auditId, entityId, force, reqId });
+  };
+
+  const standaloneUploadMutation = useMutation({
+    mutationFn: (file: File) => api.uploadResource(file),
+    onMutate: () => {
+      setUploadMsg(null);
+      setUploadError(null);
+    },
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["nodes"] });
+      setUploadMsg(
+        res.inbox_node_id
+          ? `已上传 ${res.display_name} 并生成待审草稿`
+          : `已上传 ${res.display_name}${res.deduplicated ? "（命中 Vault 内容去重）" : ""}`
+      );
+      setTimeout(() => setUploadMsg(null), 3500);
+    },
+    onError: (err) => {
+      setUploadError(
+        err instanceof Error ? `上传失败：${err.message}` : "上传失败，请检查文件或权限"
+      );
     },
   });
 
@@ -90,16 +160,101 @@ export function InboxPage() {
             所有外部 MCP、自动化扫描和插件写入默认先落入此处，经你确认后进入正式库，并支持审计回滚。
           </p>
         </div>
-        {tab === "proposals" && selectedIds.length > 0 && (
-          <Button
-            size="sm"
-            onClick={() => batchApprove.mutate(selectedIds)}
-            disabled={batchApprove.isPending}
+        <div className="flex items-center gap-2">
+          <label
+            className={`inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 ${
+              standaloneUploadMutation.isPending
+                ? "opacity-60 cursor-not-allowed"
+                : "cursor-pointer"
+            }`}
           >
-            <CheckCheck className="h-4 w-4" /> 批量批准 ({selectedIds.length})
-          </Button>
-        )}
+            <Upload className="h-3.5 w-3.5" />
+            {standaloneUploadMutation.isPending ? "上传中..." : "独立上传入收件箱"}
+            <input
+              type="file"
+              className="hidden"
+              disabled={standaloneUploadMutation.isPending}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) standaloneUploadMutation.mutate(file);
+                e.target.value = "";
+              }}
+            />
+          </label>
+          {tab === "proposals" && selectedIds.length > 0 && (
+            <Button
+              size="sm"
+              onClick={() => batchApprove.mutate(selectedIds)}
+              disabled={batchApprove.isPending}
+            >
+              <CheckCheck className="h-4 w-4" /> 批量批准 ({selectedIds.length})
+            </Button>
+          )}
+        </div>
       </div>
+
+      {uploadMsg && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700">
+          {uploadMsg}
+        </div>
+      )}
+
+      {uploadError && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+          {uploadError}
+        </div>
+      )}
+
+      {rollbackError && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+          {rollbackError}
+        </div>
+      )}
+
+      {rollbackConflict && (
+        <Card className="p-4 border-amber-300 bg-amber-50/70 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-amber-900">
+                回滚已安全拦截（检测到后续编辑冲突）：{rollbackConflict.message}
+              </p>
+              <p className="text-[11px] text-amber-800">
+                目标实体：{rollbackConflict.entityId} · 审计记录：{rollbackConflict.auditId}
+              </p>
+              {rollbackConflict.destructiveDelete && (
+                <p className="text-xs font-semibold text-rose-700">
+                  警告：强制执行此操作将直接删除整个节点（{rollbackConflict.entityId}）及其后续修改内容！
+                </p>
+              )}
+            </div>
+            <div className="flex gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={rollbackMutation.isPending}
+                onClick={() => setRollbackConflict(null)}
+              >
+                取消
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={rollbackMutation.isPending}
+                onClick={() =>
+                  triggerRollback(rollbackConflict.auditId, rollbackConflict.entityId, true)
+                }
+              >
+                {rollbackConflict.destructiveDelete ? "确认强制删除节点" : "强制覆盖回滚"}
+              </Button>
+            </div>
+          </div>
+          {rollbackConflict.conflicts.length > 0 && (
+            <pre className="overflow-x-auto rounded bg-white p-2.5 text-[11px] text-slate-800 border border-amber-200">
+              {JSON.stringify(rollbackConflict.conflicts, null, 2)}
+            </pre>
+          )}
+        </Card>
+      )}
 
       <div className="flex gap-2 border-b border-slate-200 pb-2">
         <Button
@@ -245,7 +400,8 @@ export function InboxPage() {
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => rollbackMutation.mutate(log.id)}
+                    disabled={rollbackMutation.isPending}
+                    onClick={() => triggerRollback(log.id, log.entity_id, false)}
                   >
                     <RotateCcw className="h-3.5 w-3.5" /> 一键回滚
                   </Button>

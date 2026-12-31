@@ -122,10 +122,11 @@ def list_audit_logs(
 @router.post("/audit-logs/{audit_id}/rollback")
 def rollback_audit_log(
     audit_id: str,
+    force: bool = Query(default=False),
     owner: Principal = Depends(require_owner_session),
     container: AppContainer = Depends(get_container),
     session: Session = Depends(get_db_session),
 ) -> dict:
     return container.proposal_service.rollback_audit_log(
-        session, audit_id, actor_id=owner.actor_id
+        session, audit_id, actor_id=owner.actor_id, force=force
     )

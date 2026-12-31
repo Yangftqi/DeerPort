@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     vault_dir: Path | None = None
     trash_dir: Path | None = None
     thumbs_dir: Path | None = None
+    host_open_cache_dir: Path | None = None
     plugins_dir: Path | None = None
     builtin_plugins_dir: Path = Field(
         default_factory=lambda: _default_repo_root() / "backend" / "builtin_plugins"
@@ -77,6 +78,11 @@ class Settings(BaseSettings):
             return self.thumbs_dir.expanduser().resolve()
         return self.resolved_data_dir() / "thumbs"
 
+    def resolved_host_open_cache_dir(self) -> Path:
+        if self.host_open_cache_dir is not None:
+            return self.host_open_cache_dir.expanduser().resolve()
+        return self.resolved_data_dir() / "host_open_cache"
+
     def resolved_plugins_dir(self) -> Path:
         if self.plugins_dir is not None:
             return self.plugins_dir.expanduser().resolve()
@@ -91,6 +97,7 @@ class Settings(BaseSettings):
             self.resolved_vault_dir(),
             self.resolved_trash_dir(),
             self.resolved_thumbs_dir(),
+            self.resolved_host_open_cache_dir(),
             self.resolved_plugins_dir(),
         ):
             path.mkdir(parents=True, exist_ok=True)

@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
 import { formatBytes } from "@/lib/utils";
 import { SchemaFormRenderer } from "@/plugins/SchemaFormRenderer";
 import { LoginPage } from "@/features/auth/LoginPage";
 import { TagRatingPanel } from "@/features/nodes/TagRatingPanel";
-import { api } from "@/lib/api";
+import { InboxPage } from "@/features/inbox/InboxPage";
+import { api, ApiError } from "@/lib/api";
 
 describe("DeerPort Phase 1 Frontend Units", () => {
   it("formats byte sizes cleanly", () => {
@@ -95,5 +97,80 @@ describe("DeerPort Phase 1 Frontend Units", () => {
     await waitFor(() => {
       expect(spy).toHaveBeenCalledWith("node-1", { name: "音乐", rating: 10 });
     });
+  });
+
+  it("clears stale rollback conflict card when a later rollback fails with non-conflict error", async () => {
+    vi.spyOn(api, "listProposals").mockResolvedValue({ items: [] });
+    vi.spyOn(api, "listNodes").mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 100,
+      has_more: false,
+    });
+    vi.spyOn(api, "listAuditLogs").mockResolvedValue({
+      items: [
+        {
+          id: "audit-a",
+          actor_type: "user",
+          actor_id: "owner",
+          action: "node.create",
+          entity_type: "node",
+          entity_id: "node-a",
+          before_snapshot: null,
+          after_snapshot: { title: "A" },
+          proposal_id: null,
+          created_at_utc: "2026-12-31T00:00:00Z",
+        },
+        {
+          id: "audit-b",
+          actor_type: "user",
+          actor_id: "owner",
+          action: "node.update",
+          entity_type: "node",
+          entity_id: "node-b",
+          before_snapshot: { summary: "old" },
+          after_snapshot: { summary: "new" },
+          proposal_id: null,
+          created_at_utc: "2026-12-31T00:01:00Z",
+        },
+      ],
+    });
+
+    const rbSpy = vi
+      .spyOn(api, "rollbackAuditLog")
+      .mockRejectedValueOnce(
+        new ApiError(409, "ROLLBACK_CONFLICT", "Node A edited after creation", {
+          entity_id: "node-a",
+          destructive_delete: true,
+          conflicts: [{ field: "title" }],
+        })
+      )
+      .mockRejectedValueOnce(new ApiError(404, "NOT_FOUND", "Node B no longer exists"));
+
+    const qc = new QueryClient();
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <InboxPage />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /审计与回滚/ }));
+    const buttons = await screen.findAllByRole("button", { name: /一键回滚/ });
+
+    // Click A -> shows destructive conflict card for node-a / audit-a
+    fireEvent.click(buttons[0]);
+    expect(await screen.findByText(/目标实体：node-a · 审计记录：audit-a/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "确认强制删除节点" })).toBeInTheDocument();
+
+    // Click B (fails 404) -> old node-a confirmation card MUST disappear and error banner appears
+    fireEvent.click(buttons[1]);
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "确认强制删除节点" })).not.toBeInTheDocument();
+    });
+    expect(screen.getByText(/回滚失败：Node B no longer exists/)).toBeInTheDocument();
+    expect(rbSpy).toHaveBeenCalledTimes(2);
   });
 });

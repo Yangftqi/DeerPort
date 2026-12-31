@@ -46,6 +46,7 @@ def register(ctx: PluginContext) -> None:
             raise ValueError("Invalid scan directory inside library root")
 
         scanned = 0
+        skipped = 0
         created_nodes: list[str] = []
         linked_resources: list[str] = []
 
@@ -61,30 +62,40 @@ def register(ctx: PluginContext) -> None:
                 continue
 
             rel_path = resolved_file.relative_to(root_path).as_posix()
+
+            # Idempotency check: skip files already linked and attached to any node
+            existing = ctx.find_linked_resource(root_id=root_id, rel_path=rel_path)
+            if existing is not None and existing.get("attached_node_count", 0) > 0:
+                skipped += 1
+                continue
+
             title = file_path.stem or file_path.name
-            draft_node = ctx.create_inbox_node(
+            draft_node, resource = ctx.create_inbox_draft_for_linked_file(
+                root_id=root_id,
+                rel_path=rel_path,
                 type_key="media",
                 title=title,
                 summary=f"Auto-scanned from library root ({rel_path})",
                 tags=["auto-scanned"],
-            )
-            resource = ctx.link_local_file(
-                root_id=root_id,
-                rel_path=rel_path,
-                node_id=draft_node["id"],
                 role="primary",
             )
             created_nodes.append(draft_node["id"])
             linked_resources.append(resource["id"])
             await ctx.emit(
                 "resource.created",
-                {"resource_id": resource["id"], "node_id": draft_node["id"]},
+                {
+                    "resource_id": resource["id"],
+                    "node_id": draft_node["id"],
+                    "source": "scanner",
+                    "storage_mode": "linked",
+                },
             )
             scanned += 1
 
         return {
             "root_id": root_id,
             "scanned_count": scanned,
+            "skipped_count": skipped,
             "created_node_ids": created_nodes,
             "linked_resource_ids": linked_resources,
         }
@@ -101,8 +112,11 @@ def extract_basic_metadata(
     cfg = ctx.get_config()
     auto_thumb = bool(cfg.get("auto_extract_thumbnail", True))
 
+    display_name = str(res.get("display_name") or abs_path.name)
+    ext = (Path(display_name).suffix or abs_path.suffix).lower()
+
     meta: dict[str, Any] = {
-        "extension": abs_path.suffix.lower(),
+        "extension": ext,
         "media_kind": _infer_media_kind(res.get("mime_type", "")),
         "extractor": "deerport.builtin.local-media-kit",
     }
@@ -125,7 +139,7 @@ def extract_basic_metadata(
                     thumb_path.parent.mkdir(parents=True, exist_ok=True)
                     thumb.save(thumb_path, format="JPEG", quality=82)
                     thumb_rel = thumb_name
-        elif mime.startswith("text/") or abs_path.suffix.lower() in (".md", ".txt", ".json"):
+        elif mime.startswith("text/") or ext in (".md", ".txt", ".json"):
             sample = abs_path.read_text(encoding="utf-8", errors="ignore")[:100_000]
             meta["line_count"] = sample.count("\n") + (1 if sample else 0)
             meta["char_count"] = len(sample)
@@ -139,9 +153,17 @@ def extract_basic_metadata(
 
 
 async def on_resource_created(ctx: PluginContext, payload: dict[str, Any]) -> dict[str, Any]:
-    """Event hook triggered when a resource is uploaded or linked."""
+    """Event hook triggered when a resource is uploaded or linked.
+
+    Performs optional metadata & thumbnail extraction (mandatory standalone inbox staging
+    is handled atomically by StorageService so plugin failures never break uploads).
+    """
     resource_id = payload.get("resource_id")
     if not resource_id:
         return {"skipped": True}
-    updated = extract_basic_metadata(ctx, str(resource_id))
-    return {"resource_id": resource_id, "parsed_metadata": updated.get("parsed_metadata")}
+    rid = str(resource_id)
+    updated = extract_basic_metadata(ctx, rid)
+    return {
+        "resource_id": rid,
+        "parsed_metadata": updated.get("parsed_metadata"),
+    }

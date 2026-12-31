@@ -407,6 +407,7 @@ class NodeService:
         actor_id: str = "owner",
         proposal_id: str | None = None,
         record_audit: bool = True,
+        commit: bool = True,
     ) -> dict[str, Any]:
         cleaned_title = title.strip()
         if not cleaned_title:
@@ -457,8 +458,11 @@ class NodeService:
                 )
             )
 
-        session.commit()
-        session.refresh(node)
+        if commit:
+            session.commit()
+            session.refresh(node)
+        else:
+            session.flush()
         return self.get_node_detail(session, node.id)
 
     def update_node(
@@ -483,6 +487,7 @@ class NodeService:
         actor_id: str = "owner",
         proposal_id: str | None = None,
         record_audit: bool = True,
+        commit: bool = True,
     ) -> dict[str, Any]:
         node = session.get(Node, node_id)
         if node is None:
@@ -594,8 +599,11 @@ class NodeService:
                 )
             )
 
-        session.commit()
-        session.refresh(node)
+        if commit:
+            session.commit()
+            session.refresh(node)
+        else:
+            session.flush()
         return self.get_node_detail(session, node.id)
 
     def delete_node(

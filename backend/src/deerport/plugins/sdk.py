@@ -7,9 +7,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import select
+
 from deerport.domain.errors import ForbiddenError
 from deerport.infra.db import Database
-from deerport.infra.models import LibraryRoot, PluginConfig
+from deerport.infra.models import AuditLog, LibraryRoot, Node, PluginConfig
 from deerport.services.node_service import NodeService
 from deerport.services.proposal_service import ProposalService
 from deerport.services.storage_service import StorageService
@@ -91,11 +93,103 @@ class PluginContext:
             res, abs_path = self._storage_service.resolve_resource_file(session, resource_id)
             return self._storage_service.serialize_resource(res), abs_path
 
+    def find_linked_resource(
+        self, *, root_id: str, rel_path: str
+    ) -> dict[str, Any] | None:
+        self._require("fs:read_library_roots")
+        with self._db.session() as session:
+            return self._storage_service.find_linked_resource(
+                session, root_id=root_id, rel_path=rel_path
+            )
+
+    def get_resource_node_count(self, resource_id: str) -> int:
+        self._require("proposals:create")
+        with self._db.session() as session:
+            return self._storage_service.get_resource_node_count(session, resource_id)
+
+    def _assert_own_inbox_draft(self, session, node_id: str) -> None:
+        """Ensure a proposal-only plugin can only attach resources to its own inbox drafts."""
+        node = session.get(Node, node_id)
+        if node is None or node.lifecycle_state != "inbox":
+            raise ForbiddenError(
+                f"Plugin '{self.plugin_id}' can only attach resources to its own inbox drafts",
+                code="PLUGIN_PERMISSION_DENIED",
+            )
+        owned = session.scalars(
+            select(AuditLog.id).where(
+                AuditLog.entity_type == "node",
+                AuditLog.entity_id == node_id,
+                AuditLog.action == "node.create",
+                AuditLog.actor_type == "plugin",
+                AuditLog.actor_id == self.plugin_id,
+            )
+        ).first()
+        if owned is None:
+            raise ForbiddenError(
+                f"Plugin '{self.plugin_id}' cannot mutate drafts created by other actors",
+                code="PLUGIN_PERMISSION_DENIED",
+            )
+
+    def attach_resource_to_own_inbox_draft(
+        self, *, node_id: str, resource_id: str, role: str = "primary"
+    ) -> dict[str, Any]:
+        """Attach an existing resource strictly to an inbox draft owned by this plugin."""
+        self._require("proposals:create")
+        with self._db.session() as session:
+            self._assert_own_inbox_draft(session, node_id)
+            return self._storage_service.attach_resource(
+                session, node_id=node_id, resource_id=resource_id, role=role
+            )
+
+    def create_inbox_draft_for_linked_file(
+        self,
+        *,
+        root_id: str,
+        rel_path: str,
+        type_key: str,
+        title: str,
+        summary: str = "",
+        tags: list[str] | None = None,
+        role: str = "primary",
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Atomically link a whitelisted local file and create a staged inbox draft in one transaction."""
+        self._require("fs:read_library_roots")
+        self._require("proposals:create")
+        with self._db.session() as session:
+            # Link/validate file in the same uncommitted transaction so failure leaves zero orphans
+            resource = self._storage_service.link_local_file(
+                session,
+                root_id=root_id,
+                rel_path=rel_path,
+                node_id=None,
+                role=role,
+                commit=False,
+            )
+            draft = self._node_service.create_node(
+                session,
+                type_key=type_key,
+                title=title,
+                summary=summary,
+                lifecycle_state="inbox",
+                tags=tags,
+                actor_type="plugin",
+                actor_id=self.plugin_id,
+                commit=False,
+            )
+            self._storage_service._attach_resource_internal(
+                session, draft["id"], resource["id"], role=role
+            )
+            session.commit()
+            return self._node_service.get_node_detail(session, draft["id"]), resource
+
     def link_local_file(
         self, *, root_id: str, rel_path: str, node_id: str | None = None, role: str = "primary"
     ) -> dict[str, Any]:
         self._require("fs:read_library_roots")
         with self._db.session() as session:
+            if node_id is not None:
+                self._require("proposals:create")
+                self._assert_own_inbox_draft(session, node_id)
             return self._storage_service.link_local_file(
                 session, root_id=root_id, rel_path=rel_path, node_id=node_id, role=role
             )
@@ -124,6 +218,7 @@ class PluginContext:
         summary: str = "",
         markdown_body: str = "",
         properties: dict[str, Any] | None = None,
+        cover_resource_id: str | None = None,
         tags: list[str] | None = None,
     ) -> dict[str, Any]:
         """Plugins can only create staged `inbox` drafts (never directly active without approval)."""
@@ -137,6 +232,7 @@ class PluginContext:
                 markdown_body=markdown_body,
                 properties=properties or {},
                 lifecycle_state="inbox",
+                cover_resource_id=cover_resource_id,
                 tags=tags,
                 actor_type="plugin",
                 actor_id=self.plugin_id,

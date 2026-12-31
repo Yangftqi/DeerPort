@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from deerport.domain.errors import ConflictError, NotFoundError, ValidationError
 from deerport.domain.schema_validator import validate_properties_against_schema
-from deerport.infra.models import AuditLog, Node, NodeLink, Proposal, utc_now
+from deerport.infra.models import AuditLog, Node, NodeLink, Proposal, Resource, utc_now
 from deerport.services.node_service import NodeService
 
 VALID_PROPOSAL_ACTIONS = {"create_node", "update_node", "create_link", "attach_tags"}
@@ -290,8 +290,94 @@ class ProposalService:
         rows = session.scalars(stmt).all()
         return [self.serialize_audit(r) for r in rows]
 
+    @staticmethod
+    def _tag_rating_map(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """Build a normalized map keyed by lowercase tag name from a node snapshot."""
+        raw_list = snapshot.get("tag_ratings")
+        if raw_list is None:
+            raw_list = [
+                {"name": name, "rating": None, "category_id": None}
+                for name in (snapshot.get("tag_names") or [])
+            ]
+        out: dict[str, dict[str, Any]] = {}
+        for item in raw_list:
+            name = str(item.get("name", "")).strip()
+            if not name:
+                continue
+            out[name.lower()] = {
+                "name": name,
+                "rating": item.get("rating"),
+                "category_id": item.get("category_id"),
+            }
+        return out
+
+    @staticmethod
+    def _diff_node_snapshots(
+        before: dict[str, Any], after: dict[str, Any]
+    ) -> set[str]:
+        """Return set of logical field identifiers changed between two node snapshots."""
+        changed: set[str] = set()
+        for field in (
+            "type_key",
+            "title",
+            "summary",
+            "markdown_body",
+            "lifecycle_state",
+            "cover_resource_id",
+        ):
+            if before.get(field) != after.get(field):
+                changed.add(field)
+
+        missing = object()
+        b_props = dict(before.get("properties") or {})
+        a_props = dict(after.get("properties") or {})
+        for pk in set(b_props) | set(a_props):
+            if b_props.get(pk, missing) != a_props.get(pk, missing):
+                changed.add(f"properties.{pk}")
+
+        b_tags = ProposalService._tag_rating_map(before)
+        a_tags = ProposalService._tag_rating_map(after)
+        for tk in set(b_tags) | set(a_tags):
+            if b_tags.get(tk) != a_tags.get(tk):
+                changed.add(f"tag_key:{tk}")
+        return changed
+
+    @staticmethod
+    def _subsequent_node_update_logs(
+        session: Session, entity_id: str, target_audit_id: str
+    ) -> list[AuditLog]:
+        """Return all node.update AuditLogs for entity_id recorded strictly after target_audit_id."""
+        target_rowid = session.execute(
+            text("SELECT rowid FROM audit_logs WHERE id = :aid"),
+            {"aid": target_audit_id},
+        ).scalar_one_or_none()
+        if target_rowid is None:
+            return []
+        later_ids = [
+            row[0]
+            for row in session.execute(
+                text(
+                    "SELECT id FROM audit_logs "
+                    "WHERE entity_type = 'node' AND entity_id = :eid "
+                    "AND action = 'node.update' AND rowid > :rid "
+                    "ORDER BY rowid ASC"
+                ),
+                {"eid": entity_id, "rid": target_rowid},
+            ).fetchall()
+        ]
+        if not later_ids:
+            return []
+        rows = session.scalars(select(AuditLog).where(AuditLog.id.in_(later_ids))).all()
+        by_id = {r.id: r for r in rows}
+        return [by_id[i] for i in later_ids if i in by_id]
+
     def rollback_audit_log(
-        self, session: Session, audit_id: str, *, actor_id: str = "owner"
+        self,
+        session: Session,
+        audit_id: str,
+        *,
+        actor_id: str = "owner",
+        force: bool = False,
     ) -> dict[str, Any]:
         log = session.get(AuditLog, audit_id)
         if log is None:
@@ -299,37 +385,319 @@ class ProposalService:
 
         if log.entity_type == "node" and log.action == "node.update":
             before = log.before_snapshot_json
-            if not before:
-                raise ValidationError("Audit log has no before_snapshot to restore")
+            after = log.after_snapshot_json
+            if not before or not after:
+                raise ValidationError(
+                    "Audit log requires both before_snapshot and after_snapshot for safe rollback"
+                )
+            node = session.get(Node, log.entity_id)
+            if node is None:
+                raise NotFoundError(f"Node '{log.entity_id}' no longer exists")
+
+            current = self.node_service.node_snapshot(session, node)
+            subsequent_touched: set[str] = set()
+            if not force:
+                for later in self._subsequent_node_update_logs(session, log.entity_id, audit_id):
+                    if later.before_snapshot_json and later.after_snapshot_json:
+                        subsequent_touched |= self._diff_node_snapshots(
+                            later.before_snapshot_json, later.after_snapshot_json
+                        )
+
+            conflicts: list[dict[str, Any]] = []
+            reverted_fields: list[str] = []
+
+            update_kwargs: dict[str, Any] = {}
+            scalar_fields = (
+                "type_key",
+                "title",
+                "summary",
+                "markdown_body",
+                "lifecycle_state",
+                "cover_resource_id",
+            )
+            for field in scalar_fields:
+                b_val = before.get(field)
+                a_val = after.get(field)
+                if b_val == a_val:
+                    continue
+                c_val = current.get(field)
+                if (c_val != a_val or field in subsequent_touched) and not force:
+                    conflicts.append(
+                        {
+                            "field": field,
+                            "expected_after": a_val,
+                            "current": c_val,
+                            "before": b_val,
+                            "reason": (
+                                "Field was modified again by subsequent edit history"
+                                if c_val == a_val
+                                else "Current field value differs from target audit snapshot"
+                            ),
+                        }
+                    )
+                else:
+                    if field == "cover_resource_id":
+                        if b_val is None:
+                            update_kwargs["clear_cover"] = True
+                        else:
+                            if session.get(Resource, b_val) is None:
+                                conflicts.append(
+                                    {
+                                        "field": "cover_resource_id",
+                                        "expected_after": a_val,
+                                        "current": c_val,
+                                        "before": b_val,
+                                        "reason": "Referenced cover resource no longer exists",
+                                    }
+                                )
+                                continue
+                            update_kwargs["cover_resource_id"] = b_val
+                    else:
+                        update_kwargs[field] = b_val
+                    reverted_fields.append(field)
+
+            # Key-level selective rollback for dynamic properties
+            before_props = dict(before.get("properties") or {})
+            after_props = dict(after.get("properties") or {})
+            current_props = dict(current.get("properties") or {})
+            next_props = dict(current_props)
+            props_changed = False
+            missing = object()
+
+            for prop_key in sorted(set(before_props) | set(after_props)):
+                b_val = before_props.get(prop_key, missing)
+                a_val = after_props.get(prop_key, missing)
+                if b_val == a_val:
+                    continue
+                c_val = current_props.get(prop_key, missing)
+                prop_field = f"properties.{prop_key}"
+                if (c_val != a_val or prop_field in subsequent_touched) and not force:
+                    conflicts.append(
+                        {
+                            "field": prop_field,
+                            "expected_after": None if a_val is missing else a_val,
+                            "expected_present": a_val is not missing,
+                            "current": None if c_val is missing else c_val,
+                            "current_present": c_val is not missing,
+                            "before": None if b_val is missing else b_val,
+                            "reason": (
+                                "Property was modified again by subsequent edit history"
+                                if c_val == a_val
+                                else "Current property value differs from target audit snapshot"
+                            ),
+                        }
+                    )
+                else:
+                    if b_val is missing:
+                        next_props.pop(prop_key, None)
+                    else:
+                        next_props[prop_key] = b_val
+                    props_changed = True
+                    reverted_fields.append(prop_field)
+
+            if props_changed:
+                update_kwargs["properties"] = next_props
+                update_kwargs["merge_properties"] = False
+
+            # Per-tag selective rollback for tags and per-tag ratings
+            before_tags = self._tag_rating_map(before)
+            after_tags = self._tag_rating_map(after)
+            current_tags = self._tag_rating_map(current)
+            next_tags = dict(current_tags)
+            tags_changed = False
+
+            for tag_key in sorted(set(before_tags) | set(after_tags)):
+                b_item = before_tags.get(tag_key)
+                a_item = after_tags.get(tag_key)
+                if b_item == a_item:
+                    continue
+                c_item = current_tags.get(tag_key)
+                tag_marker = f"tag_key:{tag_key}"
+                if (c_item != a_item or tag_marker in subsequent_touched) and not force:
+                    display_name = (a_item or b_item or {}).get("name", tag_key)
+                    conflicts.append(
+                        {
+                            "field": f"tag:{display_name}",
+                            "expected_after": a_item,
+                            "current": c_item,
+                            "before": b_item,
+                            "reason": (
+                                "Tag was modified again by subsequent edit history"
+                                if c_item == a_item
+                                else "Current tag state differs from target audit snapshot"
+                            ),
+                        }
+                    )
+                else:
+                    if b_item is None:
+                        next_tags.pop(tag_key, None)
+                    else:
+                        next_tags[tag_key] = b_item
+                    tags_changed = True
+                    display_name = (a_item or b_item or {}).get("name", tag_key)
+                    reverted_fields.append(f"tag:{display_name}")
+
+            if tags_changed:
+                update_kwargs["tag_ratings"] = list(next_tags.values())
+                update_kwargs["replace_tag_ratings"] = True
+
+            if conflicts:
+                raise ConflictError(
+                    "Rollback conflict: one or more fields were modified by subsequent edits",
+                    code="ROLLBACK_CONFLICT",
+                    details={
+                        "audit_id": audit_id,
+                        "entity_id": log.entity_id,
+                        "conflicts": conflicts,
+                    },
+                )
+
+            if not reverted_fields:
+                raise ValidationError(
+                    "Audit log contains no field differences to roll back",
+                    code="NOTHING_TO_ROLLBACK",
+                )
+
             restored = self.node_service.update_node(
                 session,
                 log.entity_id,
-                type_key=before["type_key"],
-                title=before["title"],
-                summary=before["summary"],
-                markdown_body=before["markdown_body"],
-                properties=before.get("properties") or {},
-                merge_properties=False,
-                lifecycle_state=before["lifecycle_state"],
-                cover_resource_id=before.get("cover_resource_id"),
-                clear_cover=before.get("cover_resource_id") is None,
-                tag_ratings=before.get("tag_ratings")
-                if "tag_ratings" in before
-                else [{"name": n, "rating": None} for n in before.get("tag_names", [])],
-                replace_tag_ratings=True,
+                **update_kwargs,
                 actor_type="user",
                 actor_id=f"rollback:{actor_id}",
             )
-            return {"rolled_back_audit_id": audit_id, "action": "restored_node", "node": restored}
+            return {
+                "rolled_back_audit_id": audit_id,
+                "action": "restored_node",
+                "reverted_fields": reverted_fields,
+                "node": restored,
+            }
 
         if log.entity_type == "node" and log.action == "node.create":
+            node = session.get(Node, log.entity_id)
+            if node is None:
+                raise NotFoundError(f"Node '{log.entity_id}' no longer exists")
+            if not force:
+                if not log.after_snapshot_json:
+                    raise ConflictError(
+                        "Rollback blocked: creation audit log is missing snapshot; pass force=true to delete node anyway",
+                        code="ROLLBACK_CONFLICT",
+                        details={
+                            "audit_id": audit_id,
+                            "entity_id": log.entity_id,
+                            "destructive_delete": True,
+                            "conflicts": [
+                                {
+                                    "field": "after_snapshot",
+                                    "expected_after": None,
+                                    "current": "node_exists",
+                                    "reason": "Creation audit log lacks after_snapshot to verify unmodified state",
+                                }
+                            ],
+                        },
+                    )
+                current = self.node_service.node_snapshot(session, node)
+                created_snap = log.after_snapshot_json
+                create_conflicts: list[dict[str, Any]] = []
+                conflict_fields_seen: set[str] = set()
+
+                for field in (
+                    "type_key",
+                    "title",
+                    "summary",
+                    "markdown_body",
+                    "lifecycle_state",
+                    "cover_resource_id",
+                ):
+                    if current.get(field) != created_snap.get(field):
+                        conflict_fields_seen.add(field)
+                        create_conflicts.append(
+                            {
+                                "field": field,
+                                "expected_after": created_snap.get(field),
+                                "current": current.get(field),
+                            }
+                        )
+
+                missing = object()
+                c_props = dict(current.get("properties") or {})
+                a_props = dict(created_snap.get("properties") or {})
+                for pk in sorted(set(c_props) | set(a_props)):
+                    c_val = c_props.get(pk, missing)
+                    a_val = a_props.get(pk, missing)
+                    if c_val != a_val:
+                        field_name = f"properties.{pk}"
+                        conflict_fields_seen.add(field_name)
+                        create_conflicts.append(
+                            {
+                                "field": field_name,
+                                "expected_after": None if a_val is missing else a_val,
+                                "expected_present": a_val is not missing,
+                                "current": None if c_val is missing else c_val,
+                                "current_present": c_val is not missing,
+                            }
+                        )
+
+                c_tags = self._tag_rating_map(current)
+                a_tags = self._tag_rating_map(created_snap)
+                for tk in sorted(set(c_tags) | set(a_tags)):
+                    if c_tags.get(tk) != a_tags.get(tk):
+                        display = (c_tags.get(tk) or a_tags.get(tk) or {}).get("name", tk)
+                        conflict_fields_seen.add(f"tag_key:{tk}")
+                        create_conflicts.append(
+                            {
+                                "field": f"tag:{display}",
+                                "expected_after": a_tags.get(tk),
+                                "current": c_tags.get(tk),
+                            }
+                        )
+
+                # Also detect ABA subsequent edits (edited then reverted back to initial values)
+                for later in self._subsequent_node_update_logs(session, log.entity_id, audit_id):
+                    if not (later.before_snapshot_json and later.after_snapshot_json):
+                        continue
+                    touched = self._diff_node_snapshots(
+                        later.before_snapshot_json, later.after_snapshot_json
+                    )
+                    for item in sorted(touched):
+                        if item in conflict_fields_seen:
+                            continue
+                        conflict_fields_seen.add(item)
+                        field_label = (
+                            f"tag:{item[len('tag_key:'):]}"
+                            if item.startswith("tag_key:")
+                            else item
+                        )
+                        create_conflicts.append(
+                            {
+                                "field": field_label,
+                                "expected_after": "unmodified_since_creation",
+                                "current": "modified_in_subsequent_edit",
+                                "reason": "Node has subsequent edit history after creation",
+                            }
+                        )
+
+                if create_conflicts:
+                    raise ConflictError(
+                        "Rollback conflict: node was modified after creation; pass force=true to delete entire node",
+                        code="ROLLBACK_CONFLICT",
+                        details={
+                            "audit_id": audit_id,
+                            "entity_id": log.entity_id,
+                            "destructive_delete": True,
+                            "conflicts": create_conflicts,
+                        },
+                    )
             self.node_service.delete_node(
                 session,
                 log.entity_id,
                 actor_type="user",
                 actor_id=f"rollback:{actor_id}",
             )
-            return {"rolled_back_audit_id": audit_id, "action": "deleted_created_node", "entity_id": log.entity_id}
+            return {
+                "rolled_back_audit_id": audit_id,
+                "action": "deleted_created_node",
+                "entity_id": log.entity_id,
+            }
 
         if log.entity_type == "node_link" and log.action == "link.create":
             link = session.get(NodeLink, log.entity_id)

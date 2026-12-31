@@ -147,6 +147,7 @@ export interface ResourceItem {
   role?: string;
   sort_order?: number;
   deduplicated?: boolean;
+  inbox_node_id?: string | null;
   created_at_utc: string;
 }
 
@@ -440,10 +441,11 @@ export const api = {
     request<ProposalItem>(`/api/v1/proposals/${proposalId}/reject`, { method: "POST" }),
   listAuditLogs: (limit = 40) =>
     request<{ items: AuditLogItem[] }>(`/api/v1/audit-logs?limit=${limit}`),
-  rollbackAuditLog: (auditId: string) =>
-    request<Record<string, unknown>>(`/api/v1/audit-logs/${auditId}/rollback`, {
-      method: "POST",
-    }),
+  rollbackAuditLog: (auditId: string, force = false) =>
+    request<Record<string, unknown>>(
+      `/api/v1/audit-logs/${auditId}/rollback${force ? "?force=true" : ""}`,
+      { method: "POST" }
+    ),
 
   // Plugins
   listPlugins: () =>

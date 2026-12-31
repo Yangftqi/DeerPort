@@ -18,14 +18,17 @@ from deerport.domain.errors import (
     ValidationError,
 )
 from deerport.infra.filesystem import (
+    commit_temp_to_vault_cas,
     compute_sha256_file,
     guess_mime_type,
     move_to_safe_trash,
     open_path_on_host,
+    prepare_host_open_preview_copy,
     resolve_safe_path_under_root,
-    store_bytes_in_vault,
+    stream_upload_to_temp,
 )
 from deerport.infra.models import AuditLog, LibraryRoot, Node, NodeResource, Resource
+from deerport.services.node_service import NodeService
 
 
 def _serialize_dt(value: Any) -> str | None:
@@ -49,8 +52,9 @@ def is_loopback_ip(client_ip: str | None) -> bool:
 class StorageService:
     """Manages Library Roots, dual-mode Resources, streaming resolution, and safe deletion."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, node_service: NodeService | None = None) -> None:
         self.settings = settings
+        self.node_service = node_service or NodeService()
         self.settings.ensure_directories()
 
     # --- Library Roots ---
@@ -152,6 +156,7 @@ class StorageService:
         rel_path: str,
         node_id: str | None = None,
         role: str = "primary",
+        commit: bool = True,
     ) -> dict[str, Any]:
         root = self._get_enabled_root(session, root_id)
         abs_file, norm_rel = resolve_safe_path_under_root(Path(root.abs_path), rel_path)
@@ -190,9 +195,41 @@ class StorageService:
         if node_id:
             self._attach_resource_internal(session, node_id, resource.id, role=role)
 
-        session.commit()
-        session.refresh(resource)
+        if commit:
+            session.commit()
+            session.refresh(resource)
+        else:
+            session.flush()
         return self.serialize_resource(resource)
+
+    def find_linked_resource(
+        self, session: Session, *, root_id: str, rel_path: str
+    ) -> dict[str, Any] | None:
+        """Find an existing linked Resource by (root_id, normalized_rel_path) with attached node count."""
+        root = self._get_enabled_root(session, root_id)
+        _, norm_rel = resolve_safe_path_under_root(Path(root.abs_path), rel_path)
+        existing = session.scalars(
+            select(Resource).where(
+                Resource.storage_mode == "linked",
+                Resource.root_id == root.id,
+                Resource.normalized_rel_path == norm_rel,
+            )
+        ).first()
+        if existing is None:
+            return None
+        data = self.serialize_resource(existing)
+        data["attached_node_count"] = self.get_resource_node_count(session, existing.id)
+        return data
+
+    def get_resource_node_count(self, session: Session, resource_id: str) -> int:
+        return int(
+            session.scalar(
+                select(func.count())
+                .select_from(NodeResource)
+                .where(NodeResource.resource_id == resource_id)
+            )
+            or 0
+        )
 
     def upload_managed_file(
         self,
@@ -203,52 +240,114 @@ class StorageService:
         content_type: str | None = None,
         node_id: str | None = None,
         role: str = "primary",
+        auto_stage_inbox: bool = True,
+        actor_type: str = "user",
+        actor_id: str = "owner",
     ) -> dict[str, Any]:
         safe_name = Path(filename or "upload.bin").name
-        sha_hex, rel_path, size_bytes, _abs_path = store_bytes_in_vault(
-            self.settings.resolved_vault_dir(),
-            file_stream,
-            safe_name,
-            max_bytes=self.settings.max_upload_bytes,
+        vault_dir = self.settings.resolved_vault_dir()
+        tmp_path, sha_hex, size_bytes = stream_upload_to_temp(
+            vault_dir, file_stream, max_bytes=self.settings.max_upload_bytes
         )
 
-        # Deduplicate existing managed resource record if identical SHA-256 already exists
-        existing = session.scalars(
-            select(Resource).where(
-                Resource.storage_mode == "managed",
-                Resource.sha256 == sha_hex,
-            )
-        ).first()
+        created_cas_path: Path | None = None
+        try:
+            # Check DB for existing managed resource with identical SHA-256 BEFORE placing physical blob
+            existing = session.scalars(
+                select(Resource).where(
+                    Resource.storage_mode == "managed",
+                    Resource.sha256 == sha_hex,
+                )
+            ).first()
 
-        deduplicated = False
-        if existing is not None:
-            resource = existing
-            resource.availability = "available"
-            deduplicated = True
-        else:
-            mime = content_type if content_type and content_type != "application/octet-stream" else guess_mime_type(safe_name)
-            resource = Resource(
-                storage_mode="managed",
-                root_id=None,
-                normalized_rel_path=rel_path,
-                display_name=safe_name,
-                sha256=sha_hex,
-                mime_type=mime,
-                size_bytes=size_bytes,
-                availability="available",
-                parsed_metadata_json={},
-            )
-            session.add(resource)
-            session.flush()
+            deduplicated = False
+            if existing is not None:
+                existing_file, _ = resolve_safe_path_under_root(
+                    vault_dir, existing.normalized_rel_path
+                )
+                if existing_file.exists():
+                    # Reuse existing physical file regardless of extension; discard temp copy
+                    tmp_path.unlink(missing_ok=True)
+                else:
+                    rel_path, final_path, created_new = commit_temp_to_vault_cas(
+                        vault_dir, tmp_path, sha_hex
+                    )
+                    if created_new:
+                        created_cas_path = final_path
+                    existing.normalized_rel_path = rel_path
+                resource = existing
+                resource.availability = "available"
+                deduplicated = True
+            else:
+                rel_path, final_path, created_new = commit_temp_to_vault_cas(
+                    vault_dir, tmp_path, sha_hex
+                )
+                if created_new:
+                    created_cas_path = final_path
+                mime = (
+                    content_type
+                    if content_type and content_type != "application/octet-stream"
+                    else guess_mime_type(safe_name)
+                )
+                resource = Resource(
+                    storage_mode="managed",
+                    root_id=None,
+                    normalized_rel_path=rel_path,
+                    display_name=safe_name,
+                    sha256=sha_hex,
+                    mime_type=mime,
+                    size_bytes=size_bytes,
+                    availability="available",
+                    parsed_metadata_json={},
+                )
+                session.add(resource)
+                session.flush()
 
-        if node_id:
-            self._attach_resource_internal(session, node_id, resource.id, role=role)
+            inbox_node_id: str | None = None
+            if node_id:
+                self._attach_resource_internal(session, node_id, resource.id, role=role)
+            elif auto_stage_inbox and self.get_resource_node_count(session, resource.id) == 0:
+                # Atomically stage standalone upload into Inbox within the SAME DB transaction
+                title = Path(safe_name).stem or safe_name
+                is_image = (resource.mime_type or "").startswith("image/")
+                draft = self.node_service.create_node(
+                    session,
+                    type_key="media",
+                    title=title,
+                    summary=f"Uploaded file ({safe_name})",
+                    lifecycle_state="inbox",
+                    cover_resource_id=resource.id if is_image else None,
+                    tags=["uploaded"],
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    commit=False,
+                )
+                self._attach_resource_internal(session, draft["id"], resource.id, role="primary")
+                inbox_node_id = draft["id"]
 
-        session.commit()
-        session.refresh(resource)
-        data = self.serialize_resource(resource)
-        data["deduplicated"] = deduplicated
-        return data
+            session.commit()
+            session.refresh(resource)
+            data = self.serialize_resource(resource)
+            data["deduplicated"] = deduplicated
+            if inbox_node_id is not None:
+                data["inbox_node_id"] = inbox_node_id
+            return data
+        except Exception:
+            session.rollback()
+            tmp_path.unlink(missing_ok=True)
+            if created_cas_path is not None:
+                # Only remove newly created CAS blob if no committed DB row references it
+                remaining = int(
+                    session.scalar(
+                        select(func.count())
+                        .select_from(Resource)
+                        .where(Resource.sha256 == sha_hex)
+                    )
+                    or 0
+                )
+                if remaining == 0:
+                    created_cas_path.unlink(missing_ok=True)
+            raise
 
     def _attach_resource_internal(
         self, session: Session, node_id: str, resource_id: str, *, role: str = "primary"
@@ -478,7 +577,15 @@ class StorageService:
                 code="HOST_OPEN_LOOPBACK_ONLY",
             )
         res, abs_path = self.resolve_resource_file(session, resource_id)
-        open_path_on_host(abs_path, reveal_in_folder=reveal_in_folder)
+        open_target = abs_path
+        if not reveal_in_folder and res.storage_mode == "managed":
+            open_target = prepare_host_open_preview_copy(
+                abs_path,
+                self.settings.resolved_host_open_cache_dir(),
+                resource_id=res.id,
+                display_name=res.display_name,
+            )
+        open_path_on_host(open_target, reveal_in_folder=reveal_in_folder)
         return {"status": "opened", "resource_id": res.id, "reveal_in_folder": reveal_in_folder}
 
     def serialize_resource(self, res: Resource) -> dict[str, Any]:

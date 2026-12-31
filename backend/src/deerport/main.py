@@ -38,7 +38,7 @@ def build_container(settings: Settings | None = None) -> AppContainer:
         auth_service.ensure_initial_passcode_from_env(session)
 
     node_service = NodeService()
-    storage_service = StorageService(cfg)
+    storage_service = StorageService(cfg, node_service=node_service)
     proposal_service = ProposalService(node_service)
     event_bus = EventBus()
     plugin_kernel = PluginKernel(
