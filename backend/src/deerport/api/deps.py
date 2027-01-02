@@ -15,6 +15,8 @@ from deerport.mcp.tool_registry import ToolRegistry
 from deerport.plugins.event_bus import EventBus
 from deerport.plugins.kernel import PluginKernel
 from deerport.services.auth_service import AuthService, Principal
+from deerport.services.copilot_service import CopilotService
+from deerport.services.llm_router import LlmRouterService
 from deerport.services.node_service import NodeService
 from deerport.services.proposal_service import ProposalService
 from deerport.services.storage_service import StorageService
@@ -31,6 +33,8 @@ class AppContainer:
     event_bus: EventBus
     plugin_kernel: PluginKernel
     tool_registry: ToolRegistry
+    llm_router: LlmRouterService
+    copilot_service: CopilotService
 
 
 def get_container(request: Request) -> AppContainer:

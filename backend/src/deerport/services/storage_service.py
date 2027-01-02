@@ -38,6 +38,43 @@ def _serialize_dt(value: Any) -> str | None:
     return iso[:-6] + "Z" if iso.endswith("+00:00") else iso
 
 
+EXECUTABLE_EXTENSIONS = frozenset(
+    {
+        ".exe",
+        ".bat",
+        ".cmd",
+        ".com",
+        ".scr",
+        ".ps1",
+        ".msi",
+        ".msp",
+        ".msc",
+        ".lnk",
+        ".pif",
+        ".hta",
+        ".vbs",
+        ".vbe",
+        ".wsf",
+        ".wsh",
+        ".jar",
+        ".sh",
+        ".appimage",
+        ".command",
+    }
+)
+
+
+def is_executable_resource_name(display_name: str, normalized_rel_path: str = "") -> bool:
+    return (
+        Path(display_name).suffix.lower() in EXECUTABLE_EXTENSIONS
+        or Path(normalized_rel_path).suffix.lower() in EXECUTABLE_EXTENSIONS
+    )
+
+
+def _is_executable_filename(name: str) -> bool:
+    return Path(name).suffix.lower() in EXECUTABLE_EXTENSIONS
+
+
 def is_loopback_ip(client_ip: str | None) -> bool:
     if not client_ip:
         return False
@@ -93,20 +130,33 @@ class StorageService:
         session.commit()
 
     def browse_root(
-        self, session: Session, root_id: str, rel_path: str = ""
+        self,
+        session: Session,
+        root_id: str,
+        rel_path: str = "",
+        *,
+        limit: int = 200,
+        offset: int = 0,
     ) -> dict[str, Any]:
         root = self._get_enabled_root(session, root_id)
         target_dir, norm_rel = resolve_safe_path_under_root(Path(root.abs_path), rel_path)
         if not target_dir.is_dir():
             raise ValidationError("Target path is not a directory")
 
+        capped_limit = min(max(int(limit), 1), 500)
+        safe_offset = max(int(offset), 0)
         entries: list[dict[str, Any]] = []
         root_real = Path(root.abs_path).resolve()
+        total_entries = 0
         for child in sorted(target_dir.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
             try:
                 child_real = child.resolve()
                 if not child_real.is_relative_to(root_real):
                     continue  # Never list symlinks escaping the root whitelist
+                idx = total_entries
+                total_entries += 1
+                if idx < safe_offset or len(entries) >= capped_limit:
+                    continue
                 child_rel = child_real.relative_to(root_real).as_posix()
                 stat = child_real.stat()
                 entries.append(
@@ -121,11 +171,16 @@ class StorageService:
             except OSError:
                 continue
 
+        truncated = safe_offset + len(entries) < total_entries
         return {
             "root_id": root.id,
             "root_name": root.name,
             "rel_path": norm_rel,
             "entries": entries,
+            "offset": safe_offset,
+            "next_offset": safe_offset + len(entries) if truncated else None,
+            "total_entries": total_entries,
+            "truncated": truncated,
         }
 
     def serialize_root(self, row: LibraryRoot) -> dict[str, Any]:
@@ -387,6 +442,14 @@ class StorageService:
         return self.serialize_resource(res)
 
     def detach_resource(self, session: Session, *, node_id: str, resource_id: str) -> None:
+        node = session.get(Node, node_id)
+        if node is not None:
+            if node.cover_resource_id == resource_id:
+                node.cover_resource_id = None
+            if node.cover_portrait_resource_id == resource_id:
+                node.cover_portrait_resource_id = None
+            if node.icon_resource_id == resource_id:
+                node.icon_resource_id = None
         session.execute(
             delete(NodeResource).where(
                 NodeResource.node_id == node_id,
@@ -579,6 +642,14 @@ class StorageService:
         res, abs_path = self.resolve_resource_file(session, resource_id)
         open_target = abs_path
         if not reveal_in_folder and res.storage_mode == "managed":
+            if _is_executable_filename(res.display_name) or _is_executable_filename(
+                res.normalized_rel_path
+            ):
+                raise ForbiddenError(
+                    "Direct execution of managed uploaded executables is forbidden; "
+                    "use reveal_in_folder or mount a trusted local library file instead",
+                    code="EXECUTABLE_MANAGED_OPEN_FORBIDDEN",
+                )
             open_target = prepare_host_open_preview_copy(
                 abs_path,
                 self.settings.resolved_host_open_cache_dir(),
@@ -602,5 +673,8 @@ class StorageService:
             "availability": res.availability,
             "parsed_metadata": res.parsed_metadata_json or {},
             "has_thumbnail": bool(res.thumbnail_rel_path),
+            "is_executable": is_executable_resource_name(
+                res.display_name, res.normalized_rel_path
+            ),
             "created_at_utc": _serialize_dt(res.created_at_utc),
         }

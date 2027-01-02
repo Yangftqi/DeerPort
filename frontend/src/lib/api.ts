@@ -57,6 +57,7 @@ export interface AuthStatus {
   initialized: boolean;
   authenticated: boolean;
   lan_mode: boolean;
+  host_open_available?: boolean;
   available_scopes: string[];
   actor: { actor_type: string; actor_id: string; scopes: string[] } | null;
 }
@@ -144,6 +145,7 @@ export interface ResourceItem {
   availability: string;
   parsed_metadata: Record<string, unknown>;
   has_thumbnail: boolean;
+  is_executable?: boolean;
   role?: string;
   sort_order?: number;
   deduplicated?: boolean;
@@ -159,6 +161,8 @@ export interface NodeSummary {
   properties: Record<string, unknown>;
   lifecycle_state: "inbox" | "active" | "archived";
   cover_resource_id: string | null;
+  cover_portrait_resource_id: string | null;
+  icon_resource_id: string | null;
   tags: TagItem[];
   average_tag_rating: number | null;
   rated_tag_count: number;
@@ -230,6 +234,79 @@ export interface PluginItem {
     entry_url?: string | null;
     schema_def?: Record<string, unknown>;
   }>;
+}
+
+export interface LlmProviderItem {
+  id: string;
+  name: string;
+  provider_type: "openai_compatible" | "gemini" | "ollama";
+  base_url: string;
+  has_api_key: boolean;
+  api_key_masked: string | null;
+  default_model: string;
+  timeout_seconds: number;
+  enabled: boolean;
+  created_at_utc: string;
+  updated_at_utc: string;
+}
+
+export interface LlmRouteItem {
+  task_type: "copilot_chat" | "fast_extract" | "vision_caption";
+  provider_id: string | null;
+  model_name: string;
+  max_tokens: number;
+  temperature: number;
+  updated_at_utc: string | null;
+}
+
+export interface CopilotSessionItem {
+  id: string;
+  title: string;
+  created_at_utc: string;
+  updated_at_utc: string;
+}
+
+export interface CopilotMessageItem {
+  id: string;
+  session_id: string;
+  role: "user" | "assistant";
+  content: string;
+  tool_trace: Array<{
+    id: string;
+    name: string;
+    arguments: Record<string, unknown>;
+    result_summary?: { mode?: string | null; error?: string | null };
+  }>;
+  referenced_node_id: string | null;
+  created_at_utc: string;
+}
+
+export interface GraphNodeItem {
+  id: string;
+  title: string;
+  type_key: string;
+  lifecycle_state: "inbox" | "active" | "archived";
+  icon_resource_id: string | null;
+  cover_resource_id: string | null;
+  average_tag_rating: number | null;
+  degree: number;
+}
+
+export interface GraphEdgeItem {
+  id: string;
+  source: string;
+  target: string;
+  relation_type: string;
+  origin: string;
+}
+
+export interface GraphResponse {
+  nodes: GraphNodeItem[];
+  edges: GraphEdgeItem[];
+  truncated: boolean;
+  total_matched: number;
+  center_node_id: string | null;
+  depth: number;
 }
 
 // --- API Methods ---
@@ -309,6 +386,29 @@ export const api = {
       has_more: boolean;
     }>(`/api/v1/nodes?${qs.toString()}`);
   },
+  getGraph: (params: {
+    q?: string;
+    type_key?: string;
+    lifecycle_state?: string;
+    tag?: string;
+    rating_min?: number;
+    rating_max?: number;
+    center_node_id?: string | null;
+    depth?: number;
+    max_nodes?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.q) qs.set("q", params.q);
+    if (params.type_key) qs.set("type_key", params.type_key);
+    if (params.lifecycle_state) qs.set("lifecycle_state", params.lifecycle_state);
+    if (params.tag) qs.set("tag", params.tag);
+    if (params.rating_min !== undefined) qs.set("rating_min", String(params.rating_min));
+    if (params.rating_max !== undefined) qs.set("rating_max", String(params.rating_max));
+    if (params.center_node_id) qs.set("center_node_id", params.center_node_id);
+    if (params.depth) qs.set("depth", String(params.depth));
+    if (params.max_nodes) qs.set("max_nodes", String(params.max_nodes));
+    return request<GraphResponse>(`/api/v1/graph?${qs.toString()}`);
+  },
   getNode: (nodeId: string) => request<NodeDetail>(`/api/v1/nodes/${nodeId}`),
   createNode: (body: {
     type_key: string;
@@ -335,10 +435,29 @@ export const api = {
       tags?: string[];
       cover_resource_id?: string | null;
       clear_cover?: boolean;
+      cover_portrait_resource_id?: string | null;
+      clear_cover_portrait?: boolean;
+      icon_resource_id?: string | null;
+      clear_icon?: boolean;
     }
   ) =>
     request<NodeDetail>(`/api/v1/nodes/${nodeId}`, {
       method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  setNodeVisuals: (
+    nodeId: string,
+    body: {
+      cover_resource_id?: string | null;
+      clear_cover?: boolean;
+      cover_portrait_resource_id?: string | null;
+      clear_cover_portrait?: boolean;
+      icon_resource_id?: string | null;
+      clear_icon?: boolean;
+    }
+  ) =>
+    request<NodeDetail>(`/api/v1/nodes/${nodeId}/visuals`, {
+      method: "PUT",
       body: JSON.stringify(body),
     }),
   deleteNode: (nodeId: string) =>
@@ -376,11 +495,15 @@ export const api = {
     }),
   deleteRoot: (rootId: string) =>
     request<void>(`/api/v1/roots/${rootId}`, { method: "DELETE" }),
-  browseRoot: (rootId: string, relPath = "") =>
+  browseRoot: (rootId: string, relPath = "", limit = 200, offset = 0) =>
     request<{
       root_id: string;
       root_name: string;
       rel_path: string;
+      offset: number;
+      next_offset: number | null;
+      total_entries: number;
+      truncated: boolean;
       entries: Array<{
         name: string;
         rel_path: string;
@@ -388,7 +511,13 @@ export const api = {
         size_bytes: number;
         mime_type: string | null;
       }>;
-    }>(`/api/v1/roots/${rootId}/browse?rel_path=${encodeURIComponent(relPath)}`),
+    }>(
+      `/api/v1/roots/${rootId}/browse?rel_path=${encodeURIComponent(relPath)}&limit=${limit}&offset=${offset}`
+    ),
+  detachResource: (resourceId: string, nodeId: string) =>
+    request<void>(`/api/v1/resources/${resourceId}/nodes/${nodeId}`, {
+      method: "DELETE",
+    }),
   uploadResource: (file: File, nodeId?: string, role = "primary") => {
     const fd = new FormData();
     fd.append("file", file);
@@ -468,4 +597,65 @@ export const api = {
       `/api/v1/plugins/${pluginId}/importers/${capabilityId}/run`,
       { method: "POST", body: JSON.stringify({ params }) }
     ),
+
+  // BYOK LLM Providers, Routes & Copilot
+  listLlmProviders: () => request<{ items: LlmProviderItem[] }>("/api/v1/llm/providers"),
+  createLlmProvider: (body: {
+    name: string;
+    provider_type: "openai_compatible" | "gemini" | "ollama";
+    base_url?: string | null;
+    api_key?: string | null;
+    default_model: string;
+    timeout_seconds?: number;
+    enabled?: boolean;
+  }) =>
+    request<LlmProviderItem>("/api/v1/llm/providers", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateLlmProvider: (
+    providerId: string,
+    body: {
+      name?: string;
+      base_url?: string;
+      api_key?: string;
+      clear_api_key?: boolean;
+      default_model?: string;
+      timeout_seconds?: number;
+      enabled?: boolean;
+    }
+  ) =>
+    request<LlmProviderItem>(`/api/v1/llm/providers/${providerId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteLlmProvider: (providerId: string) =>
+    request<void>(`/api/v1/llm/providers/${providerId}`, { method: "DELETE" }),
+  testLlmProvider: (providerId: string) =>
+    request<{ ok: boolean; provider_id: string; model: string; reply_preview: string }>(
+      `/api/v1/llm/providers/${providerId}/test`,
+      { method: "POST" }
+    ),
+  listLlmRoutes: () => request<{ items: LlmRouteItem[] }>("/api/v1/llm/routes"),
+  upsertLlmRoute: (
+    taskType: string,
+    body: {
+      provider_id: string | null;
+      model_name?: string;
+      max_tokens?: number;
+      temperature?: number;
+    }
+  ) =>
+    request<LlmRouteItem>(`/api/v1/llm/routes/${encodeURIComponent(taskType)}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  listCopilotSessions: () =>
+    request<{ items: CopilotSessionItem[] }>("/api/v1/copilot/sessions"),
+  getCopilotMessages: (sessionId: string) =>
+    request<{ items: CopilotMessageItem[] }>(
+      `/api/v1/copilot/sessions/${sessionId}/messages`
+    ),
+  deleteCopilotSession: (sessionId: string) =>
+    request<void>(`/api/v1/copilot/sessions/${sessionId}`, { method: "DELETE" }),
 };

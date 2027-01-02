@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any
 
-from sqlalchemy import and_, delete, func, or_, select, text
+from sqlalchemy import and_, case, delete, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from deerport.domain.errors import ConflictError, NotFoundError, ValidationError
@@ -30,6 +31,30 @@ from deerport.infra.models import (
 
 VALID_LIFECYCLE_STATES = {"inbox", "active", "archived"}
 VALID_SORT_KEYS = {"updated_desc", "created_desc", "title_asc", "rating_desc"}
+_EXECUTABLE_SUFFIXES = frozenset(
+    {
+        ".exe",
+        ".bat",
+        ".cmd",
+        ".com",
+        ".scr",
+        ".ps1",
+        ".msi",
+        ".msp",
+        ".msc",
+        ".lnk",
+        ".pif",
+        ".hta",
+        ".vbs",
+        ".vbe",
+        ".wsf",
+        ".wsh",
+        ".jar",
+        ".sh",
+        ".appimage",
+        ".command",
+    }
+)
 
 
 def _slugify(name: str) -> str:
@@ -372,6 +397,43 @@ class NodeService:
             ).all()
         )
 
+    def _validate_image_resource(
+        self, session: Session, resource_id: str, *, label: str
+    ) -> Resource:
+        res = session.get(Resource, resource_id)
+        if res is None:
+            raise NotFoundError(f"{label} resource '{resource_id}' not found")
+        if not (res.mime_type or "").lower().startswith("image/"):
+            raise ValidationError(
+                f"{label} resource must be an image (got '{res.mime_type}')",
+                code="INVALID_VISUAL_RESOURCE",
+            )
+        return res
+
+    def _ensure_visual_resource_attached(
+        self, session: Session, node_id: str, resource_id: str, *, role: str
+    ) -> None:
+        """Attach visual resource to node if not already linked, preserving any existing role."""
+        existing = session.get(NodeResource, (node_id, resource_id))
+        if existing is not None:
+            return
+        count = int(
+            session.scalar(
+                select(func.count())
+                .select_from(NodeResource)
+                .where(NodeResource.node_id == node_id)
+            )
+            or 0
+        )
+        session.add(
+            NodeResource(
+                node_id=node_id,
+                resource_id=resource_id,
+                role=role,
+                sort_order=count,
+            )
+        )
+
     def node_snapshot(self, session: Session, node: Node) -> dict[str, Any]:
         rows = self._fetch_node_tag_rows(session, node.id)
         return {
@@ -383,6 +445,8 @@ class NodeService:
             "properties": dict(node.properties_json or {}),
             "lifecycle_state": node.lifecycle_state,
             "cover_resource_id": node.cover_resource_id,
+            "cover_portrait_resource_id": node.cover_portrait_resource_id,
+            "icon_resource_id": node.icon_resource_id,
             "tag_names": sorted(t.name for _nt, t, _cat in rows),
             "tag_ratings": [
                 {"name": t.name, "rating": nt.rating, "category_id": t.category_id}
@@ -401,6 +465,8 @@ class NodeService:
         properties: dict[str, Any] | None = None,
         lifecycle_state: str = "active",
         cover_resource_id: str | None = None,
+        cover_portrait_resource_id: str | None = None,
+        icon_resource_id: str | None = None,
         tags: list[str] | None = None,
         tag_ratings: list[dict[str, Any]] | None = None,
         actor_type: str = "user",
@@ -421,8 +487,14 @@ class NodeService:
         validated_props = validate_properties_against_schema(
             properties or {}, schema.fields_schema_json or {}
         )
-        if cover_resource_id and session.get(Resource, cover_resource_id) is None:
-            raise NotFoundError(f"Cover resource '{cover_resource_id}' not found")
+        if cover_resource_id:
+            self._validate_image_resource(session, cover_resource_id, label="Cover")
+        if cover_portrait_resource_id:
+            self._validate_image_resource(
+                session, cover_portrait_resource_id, label="Portrait cover"
+            )
+        if icon_resource_id:
+            self._validate_image_resource(session, icon_resource_id, label="Icon")
 
         normalized_tags = normalize_tag_entries(tags=tags, tag_ratings=tag_ratings)
 
@@ -434,9 +506,24 @@ class NodeService:
             properties_json=validated_props,
             lifecycle_state=lifecycle_state,
             cover_resource_id=cover_resource_id,
+            cover_portrait_resource_id=cover_portrait_resource_id,
+            icon_resource_id=icon_resource_id,
         )
         session.add(node)
         session.flush()
+
+        if cover_resource_id:
+            self._ensure_visual_resource_attached(
+                session, node.id, cover_resource_id, role="cover_landscape"
+            )
+        if cover_portrait_resource_id:
+            self._ensure_visual_resource_attached(
+                session, node.id, cover_portrait_resource_id, role="cover_portrait"
+            )
+        if icon_resource_id:
+            self._ensure_visual_resource_attached(
+                session, node.id, icon_resource_id, role="icon"
+            )
 
         if normalized_tags:
             self._replace_node_tags(session, node.id, normalized_tags)
@@ -479,6 +566,10 @@ class NodeService:
         lifecycle_state: str | None = None,
         cover_resource_id: str | None = None,
         clear_cover: bool = False,
+        cover_portrait_resource_id: str | None = None,
+        clear_cover_portrait: bool = False,
+        icon_resource_id: str | None = None,
+        clear_icon: bool = False,
         tags: list[str] | None = None,
         add_tags: list[str] | None = None,
         tag_ratings: list[dict[str, Any]] | None = None,
@@ -515,9 +606,29 @@ class NodeService:
         if clear_cover:
             node.cover_resource_id = None
         elif cover_resource_id is not None:
-            if session.get(Resource, cover_resource_id) is None:
-                raise NotFoundError(f"Cover resource '{cover_resource_id}' not found")
+            self._validate_image_resource(session, cover_resource_id, label="Cover")
             node.cover_resource_id = cover_resource_id
+            self._ensure_visual_resource_attached(
+                session, node.id, cover_resource_id, role="cover_landscape"
+            )
+        if clear_cover_portrait:
+            node.cover_portrait_resource_id = None
+        elif cover_portrait_resource_id is not None:
+            self._validate_image_resource(
+                session, cover_portrait_resource_id, label="Portrait cover"
+            )
+            node.cover_portrait_resource_id = cover_portrait_resource_id
+            self._ensure_visual_resource_attached(
+                session, node.id, cover_portrait_resource_id, role="cover_portrait"
+            )
+        if clear_icon:
+            node.icon_resource_id = None
+        elif icon_resource_id is not None:
+            self._validate_image_resource(session, icon_resource_id, label="Icon")
+            node.icon_resource_id = icon_resource_id
+            self._ensure_visual_resource_attached(
+                session, node.id, icon_resource_id, role="icon"
+            )
 
         if properties is not None:
             if merge_properties:
@@ -605,6 +716,40 @@ class NodeService:
         else:
             session.flush()
         return self.get_node_detail(session, node.id)
+
+    def set_node_visuals(
+        self,
+        session: Session,
+        node_id: str,
+        *,
+        cover_resource_id: str | None = None,
+        clear_cover: bool = False,
+        cover_portrait_resource_id: str | None = None,
+        clear_cover_portrait: bool = False,
+        icon_resource_id: str | None = None,
+        clear_icon: bool = False,
+        actor_type: str = "user",
+        actor_id: str = "owner",
+        proposal_id: str | None = None,
+        record_audit: bool = True,
+        commit: bool = True,
+    ) -> dict[str, Any]:
+        """Unified visual slot setter (nodes scalar FKs are the SSOT)."""
+        return self.update_node(
+            session,
+            node_id,
+            cover_resource_id=cover_resource_id,
+            clear_cover=clear_cover,
+            cover_portrait_resource_id=cover_portrait_resource_id,
+            clear_cover_portrait=clear_cover_portrait,
+            icon_resource_id=icon_resource_id,
+            clear_icon=clear_icon,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            proposal_id=proposal_id,
+            record_audit=record_audit,
+            commit=commit,
+        )
 
     def delete_node(
         self,
@@ -960,6 +1105,8 @@ class NodeService:
             "properties": node.properties_json or {},
             "lifecycle_state": node.lifecycle_state,
             "cover_resource_id": node.cover_resource_id,
+            "cover_portrait_resource_id": node.cover_portrait_resource_id,
+            "icon_resource_id": node.icon_resource_id,
             "tags": serialized_tags,
             "average_tag_rating": avg_rating,
             "rated_tag_count": len(rated_values),
@@ -1002,6 +1149,10 @@ class NodeService:
                 "availability": res.availability,
                 "parsed_metadata": res.parsed_metadata_json or {},
                 "has_thumbnail": bool(res.thumbnail_rel_path),
+                "is_executable": (
+                    Path(res.display_name).suffix.lower() in _EXECUTABLE_SUFFIXES
+                    or Path(res.normalized_rel_path).suffix.lower() in _EXECUTABLE_SUFFIXES
+                ),
                 "role": nr.role,
                 "sort_order": nr.sort_order,
                 "created_at_utc": _serialize_dt(res.created_at_utc),
@@ -1014,3 +1165,183 @@ class NodeService:
         summary["incoming_links"] = [self.serialize_link(session, link) for link in incoming]
         summary["resources"] = resources
         return summary
+
+    def get_graph(
+        self,
+        session: Session,
+        *,
+        q: str | None = None,
+        type_key: str | None = None,
+        lifecycle_state: str | None = "active",
+        tag: str | None = None,
+        rating_min: int | None = None,
+        rating_max: int | None = None,
+        center_node_id: str | None = None,
+        depth: int = 1,
+        max_nodes: int = 200,
+    ) -> dict[str, Any]:
+        """Build a bounded relationship graph sharing node search/tag/rating filters and local BFS focus."""
+        validate_tag_rating(rating_min)
+        validate_tag_rating(rating_max)
+        if rating_min is not None and rating_max is not None and rating_min > rating_max:
+            raise ValidationError(
+                "rating_min cannot be greater than rating_max",
+                code="RATING_RANGE_INVALID",
+            )
+
+        capped_max = min(max(int(max_nodes), 1), 500)
+        capped_depth = min(max(int(depth), 1), 2)
+
+        filters = []
+        if lifecycle_state and lifecycle_state != "all":
+            filters.append(Node.lifecycle_state == lifecycle_state)
+        if type_key:
+            filters.append(Node.type_key == type_key)
+
+        if tag or rating_min is not None or rating_max is not None:
+            nt_filters = []
+            if tag:
+                nt_filters.append(
+                    or_(Tag.id == tag, Tag.name == tag, Tag.slug == tag.lower())
+                )
+            if rating_min is not None:
+                nt_filters.append(NodeTag.rating.is_not(None))
+                nt_filters.append(NodeTag.rating >= rating_min)
+            if rating_max is not None:
+                nt_filters.append(NodeTag.rating.is_not(None))
+                nt_filters.append(NodeTag.rating <= rating_max)
+            tag_sub = (
+                select(NodeTag.node_id)
+                .join(Tag, Tag.id == NodeTag.tag_id)
+                .where(*nt_filters)
+            )
+            filters.append(Node.id.in_(tag_sub))
+
+        if q and q.strip():
+            matched_ids = self._search_fts_ids(session, q.strip())
+            if not matched_ids:
+                if center_node_id and session.get(Node, center_node_id) is None:
+                    raise NotFoundError(f"Center node '{center_node_id}' not found")
+                return {
+                    "nodes": [],
+                    "edges": [],
+                    "truncated": False,
+                    "total_matched": 0,
+                    "center_node_id": center_node_id,
+                    "depth": capped_depth,
+                }
+            filters.append(Node.id.in_(matched_ids))
+
+        if center_node_id:
+            center = session.get(Node, center_node_id)
+            if center is None:
+                raise NotFoundError(f"Center node '{center_node_id}' not found")
+            hop_distance: dict[str, int] = {center.id: 0}
+            frontier: set[str] = {center.id}
+            for current_hop in range(1, capped_depth + 1):
+                if not frontier:
+                    break
+                hop_links = session.scalars(
+                    select(NodeLink).where(
+                        or_(
+                            NodeLink.source_node_id.in_(frontier),
+                            NodeLink.target_node_id.in_(frontier),
+                        )
+                    )
+                ).all()
+                next_frontier: set[str] = set()
+                for lk in hop_links:
+                    if lk.source_node_id not in hop_distance:
+                        hop_distance[lk.source_node_id] = current_hop
+                        next_frontier.add(lk.source_node_id)
+                    if lk.target_node_id not in hop_distance:
+                        hop_distance[lk.target_node_id] = current_hop
+                        next_frontier.add(lk.target_node_id)
+                frontier = next_frontier
+
+            # Apply filters to neighbors while keeping center node anchored, ordered by shortest hop distance
+            allowed_neighbors = set(
+                session.scalars(
+                    select(Node.id).where(Node.id.in_(set(hop_distance)), *filters)
+                ).all()
+            )
+            allowed_ids = allowed_neighbors | {center.id}
+            hop_order = case(
+                {nid: hop_distance[nid] for nid in allowed_ids},
+                value=Node.id,
+                else_=capped_depth + 1,
+            )
+            stmt = (
+                select(Node)
+                .where(Node.id.in_(allowed_ids))
+                .order_by(hop_order.asc(), Node.updated_at_utc.desc())
+            )
+            total_matched = len(allowed_ids)
+        else:
+            count_stmt = select(func.count()).select_from(Node)
+            stmt = select(Node).order_by(Node.updated_at_utc.desc())
+            if filters:
+                count_stmt = count_stmt.where(*filters)
+                stmt = stmt.where(*filters)
+            total_matched = int(session.scalar(count_stmt) or 0)
+
+        node_rows = session.scalars(stmt.limit(capped_max)).all()
+        node_ids = {n.id for n in node_rows}
+
+        # Fetch average ratings in one grouped query
+        avg_ratings: dict[str, float] = {}
+        if node_ids:
+            for nid, avg_val in session.execute(
+                select(NodeTag.node_id, func.avg(NodeTag.rating))
+                .where(NodeTag.node_id.in_(node_ids), NodeTag.rating.is_not(None))
+                .group_by(NodeTag.node_id)
+            ).all():
+                if avg_val is not None:
+                    avg_ratings[nid] = round(float(avg_val), 2)
+
+        edge_rows = (
+            session.scalars(
+                select(NodeLink).where(
+                    NodeLink.source_node_id.in_(node_ids),
+                    NodeLink.target_node_id.in_(node_ids),
+                )
+            ).all()
+            if node_ids
+            else []
+        )
+        degrees: dict[str, int] = {nid: 0 for nid in node_ids}
+        edges = []
+        for lk in edge_rows:
+            degrees[lk.source_node_id] = degrees.get(lk.source_node_id, 0) + 1
+            degrees[lk.target_node_id] = degrees.get(lk.target_node_id, 0) + 1
+            edges.append(
+                {
+                    "id": lk.id,
+                    "source": lk.source_node_id,
+                    "target": lk.target_node_id,
+                    "relation_type": lk.relation_type,
+                    "origin": lk.origin,
+                }
+            )
+
+        nodes = [
+            {
+                "id": n.id,
+                "title": n.title,
+                "type_key": n.type_key,
+                "lifecycle_state": n.lifecycle_state,
+                "icon_resource_id": n.icon_resource_id,
+                "cover_resource_id": n.cover_resource_id,
+                "average_tag_rating": avg_ratings.get(n.id),
+                "degree": degrees.get(n.id, 0),
+            }
+            for n in node_rows
+        ]
+        return {
+            "nodes": nodes,
+            "edges": edges,
+            "truncated": total_matched > len(nodes),
+            "total_matched": total_matched,
+            "center_node_id": center_node_id,
+            "depth": capped_depth,
+        }

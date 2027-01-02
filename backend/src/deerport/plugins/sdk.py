@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from deerport.domain.errors import ForbiddenError
 from deerport.infra.db import Database
+from deerport.infra.filesystem import resolve_safe_path_under_root
 from deerport.infra.models import AuditLog, LibraryRoot, Node, PluginConfig
 from deerport.services.node_service import NodeService
 from deerport.services.proposal_service import ProposalService
@@ -219,6 +220,8 @@ class PluginContext:
         markdown_body: str = "",
         properties: dict[str, Any] | None = None,
         cover_resource_id: str | None = None,
+        cover_portrait_resource_id: str | None = None,
+        icon_resource_id: str | None = None,
         tags: list[str] | None = None,
     ) -> dict[str, Any]:
         """Plugins can only create staged `inbox` drafts (never directly active without approval)."""
@@ -233,10 +236,81 @@ class PluginContext:
                 properties=properties or {},
                 lifecycle_state="inbox",
                 cover_resource_id=cover_resource_id,
+                cover_portrait_resource_id=cover_portrait_resource_id,
+                icon_resource_id=icon_resource_id,
                 tags=tags,
                 actor_type="plugin",
                 actor_id=self.plugin_id,
             )
+
+    def find_node_by_external_ref(
+        self, *, platform: str, external_id: str
+    ) -> dict[str, Any] | None:
+        """Find an existing node matching properties.external_ref (platform + id) for idempotent import."""
+        self._require("proposals:create")
+        index = self.list_external_ref_index(platform=platform)
+        return index.get(str(external_id).strip())
+
+    def list_external_ref_index(self, *, platform: str) -> dict[str, dict[str, Any]]:
+        """Build a single-query lookup map {external_id -> visual/id summary} for batch idempotent imports."""
+        self._require("proposals:create")
+        want_platform = platform.strip().lower()
+        out: dict[str, dict[str, Any]] = {}
+        with self._db.session() as session:
+            rows = session.execute(
+                select(
+                    Node.id,
+                    Node.properties_json,
+                    Node.cover_resource_id,
+                    Node.cover_portrait_resource_id,
+                    Node.icon_resource_id,
+                )
+            ).all()
+            for nid, props, cov, cov_p, icon in rows:
+                ext = (props or {}).get("external_ref")
+                if not isinstance(ext, dict):
+                    continue
+                if str(ext.get("platform", "")).strip().lower() != want_platform:
+                    continue
+                ext_id = str(ext.get("id", "")).strip()
+                if ext_id and ext_id not in out:
+                    out[ext_id] = {
+                        "id": nid,
+                        "cover_resource_id": cov,
+                        "cover_portrait_resource_id": cov_p,
+                        "icon_resource_id": icon,
+                    }
+        return out
+
+    def import_local_file_to_vault(
+        self,
+        *,
+        root_id: str,
+        rel_path: str,
+        node_id: str | None = None,
+        role: str = "attachment",
+    ) -> dict[str, Any]:
+        """Copy a whitelisted local file into managed Vault with SHA-256 dedup (no auto inbox draft)."""
+        self._require("fs:read_library_roots")
+        self._require("proposals:create")
+        root_path = self.get_library_root_path(root_id)
+        abs_file, _ = resolve_safe_path_under_root(root_path, rel_path)
+        if not abs_file.exists() or not abs_file.is_file():
+            raise FileNotFoundError(f"File not found inside library root: {rel_path}")
+        with self._db.session() as session:
+            if node_id is not None:
+                self._assert_own_inbox_draft(session, node_id)
+            with abs_file.open("rb") as fh:
+                return self._storage_service.upload_managed_file(
+                    session,
+                    file_stream=fh,
+                    filename=abs_file.name,
+                    node_id=node_id,
+                    role=role,
+                    auto_stage_inbox=False,
+                    actor_type="plugin",
+                    actor_id=self.plugin_id,
+                )
 
     def propose_node_update(
         self,

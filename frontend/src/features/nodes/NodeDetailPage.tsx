@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import ReactMarkdown from "react-markdown";
@@ -7,12 +7,24 @@ import {
   ArrowLeft,
   Download,
   ExternalLink,
+  FolderOpen,
+  Image as ImageIcon,
   Link2,
+  Play,
+  Plus,
   Save,
+  Sparkles,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { api, ApiError, type FieldSchemaSpec, type ResourceItem } from "@/lib/api";
+import {
+  buildSteamLaunchUri,
+  getSafeExternalHttpUrl,
+  isExecutableResource,
+  parseExternalRef,
+} from "@/lib/externalLinks";
 import { formatBytes } from "@/lib/utils";
 import { Badge, Button, Card, Input, Textarea } from "@/components/ui/primitives";
 import { TagRatingPanel } from "@/features/nodes/TagRatingPanel";
@@ -30,6 +42,8 @@ export function NodeDetailPage() {
   const [previewMode, setPreviewMode] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [isDirty, setIsDirty] = useState(false);
+  const syncedNodeIdRef = useRef<string | null>(null);
 
   // Manual link creation
   const [targetNodeId, setTargetNodeId] = useState("");
@@ -42,6 +56,39 @@ export function NodeDetailPage() {
     referencing: Array<{ id: string; title: string }>;
   } | null>(null);
   const [deletePhysical, setDeletePhysical] = useState(false);
+
+  // Local LibraryRoot file mount modal
+  const [showMountModal, setShowMountModal] = useState(false);
+  const [selectedRootId, setSelectedRootId] = useState("");
+  const [browsePath, setBrowsePath] = useState("");
+  const [browseOffset, setBrowseOffset] = useState(0);
+  const [mountRole, setMountRole] = useState("primary");
+  const [mountError, setMountError] = useState<string | null>(null);
+
+  // Executable launch confirmation modal
+  const [execConfirmTarget, setExecConfirmTarget] = useState<ResourceItem | null>(null);
+
+  // String list draft inputs keyed by field name
+  const [listItemDrafts, setListItemDrafts] = useState<Record<string, string>>({});
+
+  const authStatusQuery = useQuery({
+    queryKey: ["auth-status"],
+    queryFn: api.getAuthStatus,
+  });
+
+  const rootsQuery = useQuery({
+    queryKey: ["library-roots"],
+    queryFn: api.listRoots,
+    enabled: showMountModal,
+  });
+
+  const browseQuery = useQuery({
+    queryKey: ["browse-root", selectedRootId, browsePath, browseOffset],
+    queryFn: () => api.browseRoot(selectedRootId, browsePath, 200, browseOffset),
+    enabled: showMountModal && Boolean(selectedRootId),
+  });
+
+  const hostOpenAvailable = Boolean(authStatusQuery.data?.host_open_available);
 
   const nodeQuery = useQuery({
     queryKey: ["node", nodeId],
@@ -63,12 +110,18 @@ export function NodeDetailPage() {
 
   useEffect(() => {
     if (!node) return;
+    const switchedNode = syncedNodeIdRef.current !== node.id;
+    if (!switchedNode && isDirty) return;
+    syncedNodeIdRef.current = node.id;
     setTitle(node.title);
     setSummary(node.summary);
     setMarkdownBody(node.markdown_body);
     setLifecycleState(node.lifecycle_state);
     setPropsDraft(node.properties || {});
-  }, [node]);
+    if (switchedNode) {
+      setIsDirty(false);
+    }
+  }, [node, isDirty]);
 
   const currentSchema = (schemasQuery.data?.items ?? []).find(
     (s) => s.type_key === node?.type_key
@@ -84,6 +137,7 @@ export function NodeDetailPage() {
         properties: propsDraft,
       }),
     onSuccess: () => {
+      setIsDirty(false);
       queryClient.invalidateQueries({ queryKey: ["node", nodeId] });
       queryClient.invalidateQueries({ queryKey: ["nodes"] });
       setErrorMsg(null);
@@ -104,6 +158,52 @@ export function NodeDetailPage() {
     },
     onError: (err) => setErrorMsg(err instanceof ApiError ? err.message : "上传失败"),
   });
+
+  const linkLocalMutation = useMutation({
+    mutationFn: (relPath: string) =>
+      api.linkLocalFile({
+        root_id: selectedRootId,
+        rel_path: relPath,
+        node_id: nodeId,
+        role: mountRole,
+      }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["node", nodeId] });
+      queryClient.invalidateQueries({ queryKey: ["nodes"] });
+      setShowMountModal(false);
+      setMountError(null);
+      setErrorMsg(null);
+      setStatusMsg("已从本地白名单目录挂载文件");
+      setTimeout(() => setStatusMsg(null), 2500);
+    },
+    onError: (err) => {
+      const msg = err instanceof ApiError ? err.message : "本地挂载失败";
+      setMountError(msg);
+      setErrorMsg(msg);
+    },
+  });
+
+  const setVisualsMutation = useMutation({
+    mutationFn: (body: Parameters<typeof api.setNodeVisuals>[1]) =>
+      api.setNodeVisuals(nodeId, body),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["node", nodeId] });
+      queryClient.invalidateQueries({ queryKey: ["nodes"] });
+      setErrorMsg(null);
+      setStatusMsg("视觉资产设置已更新");
+      setTimeout(() => setStatusMsg(null), 2000);
+    },
+    onError: (err) => setErrorMsg(err instanceof ApiError ? err.message : "更新视觉资产失败"),
+  });
+
+  const handleHostOpen = async (res: ResourceItem, revealInFolder = false) => {
+    try {
+      await api.hostOpenResource(res.id, revealInFolder);
+      setErrorMsg(null);
+    } catch (err) {
+      setErrorMsg(err instanceof ApiError ? err.message : "本机打开失败");
+    }
+  };
 
   const linkMutation = useMutation({
     mutationFn: () =>
@@ -154,6 +254,13 @@ export function NodeDetailPage() {
     return <Card className="p-8 text-center text-sm text-rose-600">未找到该节点</Card>;
   }
 
+  const updatePropsDraft = (
+    updater: (prev: Record<string, unknown>) => Record<string, unknown>
+  ) => {
+    setIsDirty(true);
+    setPropsDraft(updater);
+  };
+
   const renderFieldInput = (key: string, spec: FieldSchemaSpec) => {
     const val = propsDraft[key];
     const label = spec.label || key;
@@ -166,7 +273,7 @@ export function NodeDetailPage() {
             value={typeof val === "string" ? val : ""}
             onChange={(e) => {
               const v = e.target.value;
-              setPropsDraft((prev) => {
+              updatePropsDraft((prev) => {
                 const next = { ...prev };
                 if (!v) delete next[key];
                 else next[key] = v;
@@ -199,7 +306,7 @@ export function NodeDetailPage() {
             value={val !== undefined && val !== null ? String(val) : ""}
             onChange={(e) => {
               const raw = e.target.value;
-              setPropsDraft((prev) => {
+              updatePropsDraft((prev) => {
                 const next = { ...prev };
                 if (!raw) delete next[key];
                 else next[key] = Number(raw);
@@ -219,7 +326,7 @@ export function NodeDetailPage() {
             value={typeof val === "string" ? val.slice(0, 10) : ""}
             onChange={(e) => {
               const v = e.target.value;
-              setPropsDraft((prev) => {
+              updatePropsDraft((prev) => {
                 const next = { ...prev };
                 if (!v) delete next[key];
                 else next[key] = v;
@@ -238,7 +345,7 @@ export function NodeDetailPage() {
             value={typeof val === "string" ? val : ""}
             onChange={(e) => {
               const v = e.target.value;
-              setPropsDraft((prev) => {
+              updatePropsDraft((prev) => {
                 const next = { ...prev };
                 if (!v) delete next[key];
                 else next[key] = v;
@@ -249,8 +356,142 @@ export function NodeDetailPage() {
         </div>
       );
     }
+    if (spec.type === "boolean") {
+      return (
+        <label key={key} className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={Boolean(val)}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              updatePropsDraft((prev) => ({ ...prev, [key]: checked }));
+            }}
+          />
+          <span>{label}</span>
+        </label>
+      );
+    }
+    if (spec.type === "external_id") {
+      const obj =
+        val && typeof val === "object" ? (val as Record<string, unknown>) : {};
+      const platform = typeof obj.platform === "string" ? obj.platform : "";
+      const extId =
+        typeof obj.id === "string" || typeof obj.id === "number" ? String(obj.id) : "";
+      const extUrl = typeof obj.url === "string" ? obj.url : "";
+
+      const updateExt = (patch: Partial<{ platform: string; id: string; url: string }>) => {
+        const nextPlatform = patch.platform ?? platform;
+        const nextId = patch.id ?? extId;
+        const nextUrl = patch.url ?? extUrl;
+        updatePropsDraft((prev) => {
+          const next = { ...prev };
+          if (!nextPlatform.trim() && !nextId.trim() && !nextUrl.trim()) {
+            delete next[key];
+          } else {
+            const payload: Record<string, string> = {
+              platform: nextPlatform,
+              id: nextId,
+            };
+            if (nextUrl.trim()) payload.url = nextUrl;
+            next[key] = payload;
+          }
+          return next;
+        });
+      };
+
+      return (
+        <div key={key} className="space-y-1.5 rounded-lg border border-slate-200 p-2.5 bg-slate-50/50">
+          <label className="text-xs font-medium text-slate-600">{label}</label>
+          <div className="grid grid-cols-2 gap-1.5">
+            <Input
+              className="text-xs"
+              placeholder="平台 (如 steam)"
+              value={platform}
+              onChange={(e) => updateExt({ platform: e.target.value })}
+            />
+            <Input
+              className="text-xs"
+              placeholder="外部 ID (如 294100)"
+              value={extId}
+              onChange={(e) => updateExt({ id: e.target.value })}
+            />
+          </div>
+          <Input
+            className="text-xs"
+            placeholder="商店/来源链接 (仅支持 http/https)"
+            value={extUrl}
+            onChange={(e) => updateExt({ url: e.target.value })}
+          />
+        </div>
+      );
+    }
+    if (spec.type === "string_list") {
+      const items = Array.isArray(val) ? val.filter((v): v is string => typeof v === "string") : [];
+      const draftVal = listItemDrafts[key] ?? "";
+      const addItem = () => {
+        const cleaned = draftVal.trim();
+        if (!cleaned) return;
+        const nextList = Array.from(new Set([...items, cleaned]));
+        updatePropsDraft((prev) => ({ ...prev, [key]: nextList }));
+        setListItemDrafts((prev) => ({ ...prev, [key]: "" }));
+      };
+      return (
+        <div key={key} className="space-y-1.5">
+          <label className="text-xs font-medium text-slate-600">{label}</label>
+          <div className="flex flex-wrap gap-1">
+            {items.map((item) => (
+              <span
+                key={item}
+                className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-700"
+              >
+                {item}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextList = items.filter((x) => x !== item);
+                    updatePropsDraft((prev) => {
+                      const next = { ...prev };
+                      if (nextList.length === 0) delete next[key];
+                      else next[key] = nextList;
+                      return next;
+                    });
+                  }}
+                  className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                  aria-label={`移除 ${item}`}
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+          <div className="flex gap-1.5">
+            <Input
+              className="text-xs"
+              placeholder={`添加${label}条目...`}
+              value={draftVal}
+              onChange={(e) =>
+                setListItemDrafts((prev) => ({ ...prev, [key]: e.target.value }))
+              }
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addItem();
+                }
+              }}
+            />
+            <Button type="button" size="sm" variant="outline" onClick={addItem}>
+              <Plus className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </div>
+      );
+    }
     return null;
   };
+
+  const extRef = parseExternalRef(propsDraft);
+  const steamLaunchUri = buildSteamLaunchUri(extRef);
+  const safeStoreUrl = getSafeExternalHttpUrl(extRef);
 
   return (
     <div className="space-y-5">
@@ -294,31 +535,84 @@ export function NodeDetailPage() {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         {/* Main Column: Title, Markdown, Media */}
         <div className="lg:col-span-2 space-y-4">
-          <Card className="p-5 space-y-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge tone="indigo">{node.type_key}</Badge>
-              <select
-                className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs"
-                value={lifecycleState}
-                onChange={(e) =>
-                  setLifecycleState(e.target.value as "active" | "inbox" | "archived")
-                }
-              >
-                <option value="active">active（正式库）</option>
-                <option value="inbox">inbox（暂存收件箱）</option>
-                <option value="archived">archived（已归档）</option>
-              </select>
-            </div>
-            <Input
-              className="text-lg font-bold"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-            />
-            <Input
-              placeholder="节点简介"
-              value={summary}
-              onChange={(e) => setSummary(e.target.value)}
-            />
+          <Card className="overflow-hidden">
+            {(node.cover_resource_id || node.cover_portrait_resource_id) && (
+              <div className="relative h-44 w-full bg-slate-100 border-b border-slate-100 overflow-hidden">
+                <img
+                  src={`/api/v1/resources/${node.cover_resource_id ?? node.cover_portrait_resource_id}/stream`}
+                  alt={`${node.title} 封面`}
+                  className="h-full w-full object-cover object-center"
+                />
+                <div className="absolute bottom-2 right-2 flex gap-1.5">
+                  {node.cover_resource_id && <Badge tone="indigo">横版封面</Badge>}
+                  {node.cover_portrait_resource_id && <Badge tone="emerald">竖版封面</Badge>}
+                </div>
+              </div>
+            )}
+            <div className="p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone="indigo">{node.type_key}</Badge>
+                  <select
+                    className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs"
+                    value={lifecycleState}
+                    onChange={(e) => {
+                      setIsDirty(true);
+                      setLifecycleState(e.target.value as "active" | "inbox" | "archived");
+                    }}
+                  >
+                    <option value="active">active（正式库）</option>
+                    <option value="inbox">inbox（暂存收件箱）</option>
+                    <option value="archived">archived（已归档）</option>
+                  </select>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {steamLaunchUri && (
+                    <a
+                      href={steamLaunchUri}
+                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-700"
+                    >
+                      <Play className="h-3.5 w-3.5" /> Steam 启动
+                    </a>
+                  )}
+                  {safeStoreUrl && (
+                    <a
+                      href={safeStoreUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-50"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" /> 外部页面
+                    </a>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3">
+                {node.icon_resource_id && (
+                  <img
+                    src={`/api/v1/resources/${node.icon_resource_id}/stream`}
+                    alt={`${node.title} 图标`}
+                    className="h-10 w-10 shrink-0 rounded-lg border border-slate-200 bg-white object-contain p-0.5 shadow-xs"
+                  />
+                )}
+                <Input
+                  className="text-lg font-bold"
+                  value={title}
+                  onChange={(e) => {
+                    setIsDirty(true);
+                    setTitle(e.target.value);
+                  }}
+                />
+              </div>
+              <Input
+                placeholder="节点简介"
+                value={summary}
+                onChange={(e) => {
+                  setIsDirty(true);
+                  setSummary(e.target.value);
+                }}
+              />
 
             <div className="space-y-2">
               <div className="flex items-center justify-between">
@@ -354,42 +648,69 @@ export function NodeDetailPage() {
                 <Textarea
                   rows={10}
                   value={markdownBody}
-                  onChange={(e) => setMarkdownBody(e.target.value)}
+                  onChange={(e) => {
+                    setIsDirty(true);
+                    setMarkdownBody(e.target.value);
+                  }}
                   placeholder="支持 Markdown 与 [[目标节点标题|关系]] 语法..."
                 />
               )}
+            </div>
             </div>
           </Card>
 
           {/* Media & Attachments */}
           <Card className="p-5 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-slate-900">
                 挂载资源与在线流式预览 ({node.resources.length})
               </h2>
-              <label className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 cursor-pointer">
-                <Upload className="h-3.5 w-3.5" />
-                {uploadMutation.isPending ? "上传中..." : "网页上传到 Vault"}
-                <input
-                  type="file"
-                  className="hidden"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) uploadMutation.mutate(file);
-                    e.target.value = "";
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setBrowsePath("");
+                    setBrowseOffset(0);
+                    setMountError(null);
+                    setShowMountModal(true);
                   }}
-                />
-              </label>
+                >
+                  <FolderOpen className="h-3.5 w-3.5" /> 从本地库挂载
+                </Button>
+                <label className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 cursor-pointer">
+                  <Upload className="h-3.5 w-3.5" />
+                  {uploadMutation.isPending ? "上传中..." : "网页上传到 Vault"}
+                  <input
+                    type="file"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) uploadMutation.mutate(file);
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+              </div>
             </div>
 
             {node.resources.length === 0 ? (
               <p className="text-xs text-slate-500">
-                暂无挂载文件。可以直接上传到托管 Vault，或在设置页扫描本地 Library Root 挂载。
+                暂无挂载文件。可以直接上传到托管 Vault，或点击「从本地库挂载」选择白名单目录内的本地文件。
               </p>
             ) : (
               <div className="space-y-3">
                 {node.resources.map((res) => {
                   const streamUrl = `/api/v1/resources/${res.id}/stream`;
+                  const isImg = res.mime_type.startsWith("image/");
+                  const isExe = isExecutableResource(res);
+                  const isLandscapeCover = node.cover_resource_id === res.id;
+                  const isPortraitCover = node.cover_portrait_resource_id === res.id;
+                  const isNodeIcon = node.icon_resource_id === res.id;
+                  const canDirectHostOpen =
+                    hostOpenAvailable && !(res.storage_mode === "managed" && isExe);
+
                   return (
                     <div
                       key={res.id}
@@ -406,23 +727,96 @@ export function NodeDetailPage() {
                             </Badge>
                             <span>{res.mime_type}</span>
                             <span>{formatBytes(res.size_bytes)}</span>
+                            {res.role && <Badge tone="slate">{res.role}</Badge>}
                           </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {isImg && (
+                            <>
+                              <Button
+                                size="sm"
+                                variant={isLandscapeCover ? "primary" : "outline"}
+                                disabled={setVisualsMutation.isPending}
+                                onClick={() =>
+                                  setVisualsMutation.mutate(
+                                    isLandscapeCover
+                                      ? { clear_cover: true }
+                                      : { cover_resource_id: res.id }
+                                  )
+                                }
+                              >
+                                <ImageIcon className="h-3 w-3" />
+                                {isLandscapeCover ? "已设横版封面" : "设为横版封面"}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant={isPortraitCover ? "primary" : "outline"}
+                                disabled={setVisualsMutation.isPending}
+                                onClick={() =>
+                                  setVisualsMutation.mutate(
+                                    isPortraitCover
+                                      ? { clear_cover_portrait: true }
+                                      : { cover_portrait_resource_id: res.id }
+                                  )
+                                }
+                              >
+                                <ImageIcon className="h-3 w-3" />
+                                {isPortraitCover ? "已设竖版封面" : "设为竖版封面"}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant={isNodeIcon ? "primary" : "outline"}
+                                disabled={setVisualsMutation.isPending}
+                                onClick={() =>
+                                  setVisualsMutation.mutate(
+                                    isNodeIcon
+                                      ? { clear_icon: true }
+                                      : { icon_resource_id: res.id }
+                                  )
+                                }
+                              >
+                                <Sparkles className="h-3 w-3" />
+                                {isNodeIcon ? "已设图标" : "设为图标"}
+                              </Button>
+                            </>
+                          )}
                           <a
                             href={`${streamUrl}?download=1`}
                             className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-50"
                           >
                             <Download className="h-3 w-3" /> 下载
                           </a>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => api.hostOpenResource(res.id).catch(() => {})}
-                            title="仅宿主机本机访问可用"
-                          >
-                            <ExternalLink className="h-3 w-3" /> 本机打开
-                          </Button>
+                          {hostOpenAvailable &&
+                            (canDirectHostOpen ? (
+                              <Button
+                                size="sm"
+                                variant={isExe ? "primary" : "outline"}
+                                onClick={() => {
+                                  if (isExe) setExecConfirmTarget(res);
+                                  else void handleHostOpen(res, false);
+                                }}
+                                title="仅宿主机本机访问可用"
+                              >
+                                {isExe ? (
+                                  <>
+                                    <Play className="h-3 w-3" /> 本机启动
+                                  </>
+                                ) : (
+                                  <>
+                                    <ExternalLink className="h-3 w-3" /> 本机打开
+                                  </>
+                                )}
+                              </Button>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => void handleHostOpen(res, true)}
+                                title="托管可执行文件禁止直接运行，仅支持在文件夹中定位"
+                              >
+                                <FolderOpen className="h-3 w-3" /> 定位文件夹
+                              </Button>
+                            ))}
                           <Button
                             size="sm"
                             variant="ghost"
@@ -575,6 +969,212 @@ export function NodeDetailPage() {
           </Card>
         </div>
       </div>
+
+      {/* Local LibraryRoot Mount Modal */}
+      {showMountModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <Card className="w-full max-w-xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900">从本地白名单目录挂载文件</h3>
+              <button
+                type="button"
+                onClick={() => setShowMountModal(false)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            {mountError && (
+              <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-700">
+                {mountError}
+              </div>
+            )}
+            {rootsQuery.isError && (
+              <div className="flex items-center justify-between rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-700">
+                <span>
+                  加载白名单目录失败：
+                  {rootsQuery.error instanceof ApiError ? rootsQuery.error.message : "请重试"}
+                </span>
+                <Button size="sm" variant="outline" onClick={() => void rootsQuery.refetch()}>
+                  重试
+                </Button>
+              </div>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <select
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
+                value={selectedRootId}
+                onChange={(e) => {
+                  setSelectedRootId(e.target.value);
+                  setBrowsePath("");
+                  setBrowseOffset(0);
+                  setMountError(null);
+                }}
+              >
+                <option value="">选择已配置的 Library Root...</option>
+                {(rootsQuery.data?.items ?? [])
+                  .filter((r) => r.enabled)
+                  .map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name} {r.online ? "" : "(离线)"}
+                    </option>
+                  ))}
+              </select>
+              <select
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
+                value={mountRole}
+                onChange={(e) => setMountRole(e.target.value)}
+              >
+                <option value="primary">角色：主文件 / 可执行程序 (primary)</option>
+                <option value="attachment">角色：附件 (attachment)</option>
+                <option value="cover_landscape">角色：横版封面 (cover_landscape)</option>
+                <option value="cover_portrait">角色：竖版封面 (cover_portrait)</option>
+                <option value="icon">角色：独立图标 (icon)</option>
+              </select>
+            </div>
+
+            {selectedRootId && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs text-slate-500">
+                  <span className="truncate">当前路径：/{browsePath}</span>
+                  {browsePath && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const parts = browsePath.split("/").filter(Boolean);
+                        parts.pop();
+                        setBrowsePath(parts.join("/"));
+                        setBrowseOffset(0);
+                      }}
+                      className="text-indigo-600 hover:underline cursor-pointer"
+                    >
+                      返回上级
+                    </button>
+                  )}
+                </div>
+                <div className="max-h-72 overflow-y-auto rounded-lg border border-slate-200 divide-y divide-slate-100">
+                  {browseQuery.isLoading ? (
+                    <div className="p-4 text-xs text-slate-500 text-center">加载目录中...</div>
+                  ) : browseQuery.isError ? (
+                    <div className="p-4 text-xs text-rose-700 text-center space-y-2">
+                      <p>
+                        读取目录失败：
+                        {browseQuery.error instanceof ApiError
+                          ? browseQuery.error.message
+                          : "目录不可访问或已离线"}
+                      </p>
+                      <Button size="sm" variant="outline" onClick={() => void browseQuery.refetch()}>
+                        重试
+                      </Button>
+                    </div>
+                  ) : (browseQuery.data?.entries ?? []).length === 0 ? (
+                    <div className="p-4 text-xs text-slate-400 text-center">空目录</div>
+                  ) : (
+                    (browseQuery.data?.entries ?? []).map((entry) => (
+                      <div
+                        key={entry.rel_path}
+                        className="flex items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-slate-50"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (entry.is_dir) {
+                              setBrowsePath(entry.rel_path);
+                              setBrowseOffset(0);
+                            }
+                          }}
+                          className={`truncate text-left ${
+                            entry.is_dir
+                              ? "font-medium text-indigo-700 hover:underline cursor-pointer"
+                              : "text-slate-700"
+                          }`}
+                        >
+                          {entry.is_dir ? `📁 ${entry.name}` : `📄 ${entry.name}`}
+                        </button>
+                        {!entry.is_dir && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={linkLocalMutation.isPending}
+                            onClick={() => linkLocalMutation.mutate(entry.rel_path)}
+                          >
+                            挂载
+                          </Button>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+                {browseQuery.data && (browseQuery.data.truncated || browseOffset > 0) && (
+                  <div className="flex items-center justify-between text-xs text-slate-500 pt-1">
+                    <span>
+                      显示 {browseOffset + 1}–{browseOffset + browseQuery.data.entries.length} / 共{" "}
+                      {browseQuery.data.total_entries} 项
+                    </span>
+                    <div className="flex gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={browseOffset <= 0}
+                        onClick={() => setBrowseOffset((prev) => Math.max(0, prev - 200))}
+                      >
+                        上一页
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={!browseQuery.data.truncated || browseQuery.data.next_offset == null}
+                        onClick={() => {
+                          if (browseQuery.data?.next_offset != null) {
+                            setBrowseOffset(browseQuery.data.next_offset);
+                          }
+                        }}
+                      >
+                        下一页
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {/* Executable Host Launch Confirmation Dialog */}
+      {execConfirmTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <Card className="w-full max-w-md p-5 space-y-4">
+            <h3 className="text-base font-semibold text-slate-900">确认本机启动可执行文件</h3>
+            <div className="space-y-1 rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-900">
+              <p>
+                文件名：<strong>{execConfirmTarget.display_name}</strong>
+              </p>
+              <p className="break-all">
+                相对路径：<code>{execConfirmTarget.normalized_rel_path}</code>
+              </p>
+              <p className="pt-1 text-amber-800">
+                仅在你确认该本地白名单文件可信时执行。此操作仅在宿主机本机回环访问下生效。
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" size="sm" onClick={() => setExecConfirmTarget(null)}>
+                取消
+              </Button>
+              <Button
+                size="sm"
+                onClick={() => {
+                  const target = execConfirmTarget;
+                  setExecConfirmTarget(null);
+                  void handleHostOpen(target, false);
+                }}
+              >
+                <Play className="h-3.5 w-3.5" /> 确认启动
+              </Button>
+            </div>
+          </Card>
+        </div>
+      )}
 
       {/* Safe Resource Delete Confirmation Dialog */}
       {deleteTarget && (

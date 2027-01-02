@@ -41,6 +41,8 @@ class CreateNodeBody(BaseModel):
     properties: dict[str, Any] = Field(default_factory=dict)
     lifecycle_state: str = "active"
     cover_resource_id: str | None = None
+    cover_portrait_resource_id: str | None = None
+    icon_resource_id: str | None = None
     tags: list[str] = Field(default_factory=list)
     tag_ratings: list[TagRatingInput] | None = None
 
@@ -55,10 +57,23 @@ class UpdateNodeBody(BaseModel):
     lifecycle_state: str | None = None
     cover_resource_id: str | None = None
     clear_cover: bool = False
+    cover_portrait_resource_id: str | None = None
+    clear_cover_portrait: bool = False
+    icon_resource_id: str | None = None
+    clear_icon: bool = False
     tags: list[str] | None = None
     add_tags: list[str] | None = None
     tag_ratings: list[TagRatingInput] | None = None
     replace_tag_ratings: bool = False
+
+
+class SetNodeVisualsBody(BaseModel):
+    cover_resource_id: str | None = None
+    clear_cover: bool = False
+    cover_portrait_resource_id: str | None = None
+    clear_cover_portrait: bool = False
+    icon_resource_id: str | None = None
+    clear_icon: bool = False
 
 
 class CreateLinkBody(BaseModel):
@@ -207,6 +222,35 @@ def list_nodes(
     )
 
 
+@router.get("/graph")
+def get_graph(
+    q: str | None = None,
+    type_key: str | None = None,
+    lifecycle_state: str = "active",
+    tag: str | None = None,
+    rating_min: int | None = Query(default=None, ge=1, le=10),
+    rating_max: int | None = Query(default=None, ge=1, le=10),
+    center_node_id: str | None = None,
+    depth: int = Query(default=1, ge=1, le=2),
+    max_nodes: int = Query(default=200, ge=1, le=500),
+    _principal: Principal = Depends(require_scope("read:nodes")),
+    container: AppContainer = Depends(get_container),
+    session: Session = Depends(get_db_session),
+) -> dict:
+    return container.node_service.get_graph(
+        session,
+        q=q,
+        type_key=type_key,
+        lifecycle_state=lifecycle_state,
+        tag=tag,
+        rating_min=rating_min,
+        rating_max=rating_max,
+        center_node_id=center_node_id,
+        depth=depth,
+        max_nodes=max_nodes,
+    )
+
+
 @router.post("/nodes", status_code=201)
 async def create_node(
     body: CreateNodeBody,
@@ -223,6 +267,8 @@ async def create_node(
         properties=body.properties,
         lifecycle_state=body.lifecycle_state,
         cover_resource_id=body.cover_resource_id,
+        cover_portrait_resource_id=body.cover_portrait_resource_id,
+        icon_resource_id=body.icon_resource_id,
         tags=body.tags,
         tag_ratings=(
             [tr.model_dump() for tr in body.tag_ratings] if body.tag_ratings is not None else None
@@ -264,12 +310,40 @@ async def update_node(
         lifecycle_state=body.lifecycle_state,
         cover_resource_id=body.cover_resource_id,
         clear_cover=body.clear_cover,
+        cover_portrait_resource_id=body.cover_portrait_resource_id,
+        clear_cover_portrait=body.clear_cover_portrait,
+        icon_resource_id=body.icon_resource_id,
+        clear_icon=body.clear_icon,
         tags=body.tags,
         add_tags=body.add_tags,
         tag_ratings=(
             [tr.model_dump() for tr in body.tag_ratings] if body.tag_ratings is not None else None
         ),
         replace_tag_ratings=body.replace_tag_ratings,
+        actor_type=principal.actor_type,
+        actor_id=principal.actor_id,
+    )
+    await container.event_bus.publish_and_wait("node.updated", {"node_id": updated["id"]})
+    return updated
+
+
+@router.put("/nodes/{node_id}/visuals")
+async def set_node_visuals(
+    node_id: str,
+    body: SetNodeVisualsBody,
+    principal: Principal = Depends(require_scope("write:direct")),
+    container: AppContainer = Depends(get_container),
+    session: Session = Depends(get_db_session),
+) -> dict:
+    updated = container.node_service.set_node_visuals(
+        session,
+        node_id,
+        cover_resource_id=body.cover_resource_id,
+        clear_cover=body.clear_cover,
+        cover_portrait_resource_id=body.cover_portrait_resource_id,
+        clear_cover_portrait=body.clear_cover_portrait,
+        icon_resource_id=body.icon_resource_id,
+        clear_icon=body.clear_icon,
         actor_type=principal.actor_type,
         actor_id=principal.actor_id,
     )

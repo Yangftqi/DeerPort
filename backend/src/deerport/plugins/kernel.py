@@ -6,6 +6,7 @@ import importlib.util
 import inspect
 import json
 import logging
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -150,6 +151,7 @@ class PluginKernel:
         if spec is None or spec.loader is None:
             raise ImportError(f"Could not import plugin module {file_path}")
         module = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = module
         spec.loader.exec_module(module)
 
         register_fn = getattr(module, func_name, None)
@@ -279,6 +281,23 @@ class PluginKernel:
         if not callable(fn):
             raise NotFoundError(
                 f"Importer capability '{capability_id}' not registered on '{plugin_id}'"
+            )
+        result = fn(params)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    async def invoke_scraper(
+        self, plugin_id: str, capability_id: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Explicitly invoke a registered scraper capability (never triggered silently)."""
+        lp = self._plugins.get(plugin_id)
+        if lp is None or not lp.enabled:
+            raise NotFoundError(f"Enabled plugin '{plugin_id}' not found")
+        fn = lp.capabilities.get("scraper", {}).get(capability_id)
+        if not callable(fn):
+            raise NotFoundError(
+                f"Scraper capability '{capability_id}' not registered on '{plugin_id}'"
             )
         result = fn(params)
         if inspect.isawaitable(result):

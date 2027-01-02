@@ -56,3 +56,16 @@ async def run_importer(
     return await container.plugin_kernel.invoke_importer(
         plugin_id, capability_id, body.params
     )
+
+
+@router.post("/{plugin_id}/scrapers/{capability_id}/run")
+async def run_scraper(
+    plugin_id: str,
+    capability_id: str,
+    body: InvokeImporterBody,
+    _owner: Principal = Depends(require_owner_session),
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    return await container.plugin_kernel.invoke_scraper(
+        plugin_id, capability_id, body.params
+    )

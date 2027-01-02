@@ -1,16 +1,19 @@
+import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { BrowserRouter, NavLink, Route, Routes } from "react-router-dom";
-import { Box, Inbox, LogOut, Settings, Shield } from "lucide-react";
+import { Bot, Box, Inbox, LogOut, Settings, Shield } from "lucide-react";
 import { api } from "@/lib/api";
 import { LoginPage } from "@/features/auth/LoginPage";
 import { NodesPage } from "@/features/nodes/NodesPage";
 import { NodeDetailPage } from "@/features/nodes/NodeDetailPage";
 import { InboxPage } from "@/features/inbox/InboxPage";
 import { SettingsPage } from "@/features/settings/SettingsPage";
+import { CopilotDrawer } from "@/features/copilot/CopilotDrawer";
 import { Badge, Button } from "@/components/ui/primitives";
 
 function AppShell({ lanMode }: { lanMode: boolean }) {
   const queryClient = useQueryClient();
+  const [copilotOpen, setCopilotOpen] = useState(false);
 
   const proposalsQuery = useQuery({
     queryKey: ["proposals", "pending"],
@@ -70,9 +73,19 @@ function AppShell({ lanMode }: { lanMode: boolean }) {
           </nav>
         </div>
 
-        <Button variant="ghost" size="sm" onClick={handleLogout} className="justify-start">
-          <LogOut className="h-4 w-4" /> 锁定退出
-        </Button>
+        <div className="space-y-1.5">
+          <Button
+            variant={copilotOpen ? "primary" : "outline"}
+            size="sm"
+            onClick={() => setCopilotOpen((v) => !v)}
+            className="w-full justify-start"
+          >
+            <Bot className="h-4 w-4" /> AI 副驾
+          </Button>
+          <Button variant="ghost" size="sm" onClick={handleLogout} className="w-full justify-start">
+            <LogOut className="h-4 w-4" /> 锁定退出
+          </Button>
+        </div>
       </aside>
 
       {/* Main Content */}
@@ -105,7 +118,19 @@ function AppShell({ lanMode }: { lanMode: boolean }) {
             </span>
           </NavLink>
         ))}
+        <button
+          type="button"
+          onClick={() => setCopilotOpen((v) => !v)}
+          className={`flex flex-col items-center gap-0.5 text-[11px] font-medium px-3 py-1 cursor-pointer ${
+            copilotOpen ? "text-indigo-600" : "text-slate-500"
+          }`}
+        >
+          <Bot className="h-5 w-5" />
+          <span>AI 副驾</span>
+        </button>
       </nav>
+
+      <CopilotDrawer open={copilotOpen} onClose={() => setCopilotOpen(false)} />
     </div>
   );
 }

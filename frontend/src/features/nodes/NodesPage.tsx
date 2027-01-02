@@ -1,9 +1,55 @@
 import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { Link2, Paperclip, Plus, Search, Star, Tag as TagIcon, X } from "lucide-react";
+import {
+  LayoutGrid,
+  Link2,
+  Network,
+  Paperclip,
+  Play,
+  Plus,
+  RectangleHorizontal,
+  RectangleVertical,
+  Search,
+  Star,
+  Table2,
+  Tag as TagIcon,
+  X,
+} from "lucide-react";
 import { api, ApiError } from "@/lib/api";
+import {
+  buildSteamLaunchUri,
+  parseExternalRef,
+  resolveCardCoverId,
+  type GalleryAspect,
+} from "@/lib/externalLinks";
+import { NodesTableView } from "@/features/nodes/NodesTableView";
+import { NodesGraphView } from "@/features/nodes/NodesGraphView";
 import { Badge, Button, Card, Input, Textarea } from "@/components/ui/primitives";
+
+const GALLERY_ASPECT_KEY = "deerport.gallery_aspect";
+const VIEW_MODE_KEY = "deerport.nodes_view_mode";
+type NodesViewMode = "gallery" | "table" | "graph";
+
+function loadInitialAspect(): GalleryAspect {
+  try {
+    const saved = window.localStorage.getItem(GALLERY_ASPECT_KEY);
+    if (saved === "portrait" || saved === "landscape") return saved;
+  } catch {
+    // ignore storage errors in restricted environments
+  }
+  return "landscape";
+}
+
+function loadInitialViewMode(): NodesViewMode {
+  try {
+    const saved = window.localStorage.getItem(VIEW_MODE_KEY);
+    if (saved === "gallery" || saved === "table" || saved === "graph") return saved;
+  } catch {
+    // ignore
+  }
+  return "gallery";
+}
 
 export function NodesPage() {
   const navigate = useNavigate();
@@ -16,6 +62,28 @@ export function NodesPage() {
   const [sort, setSort] = useState<string>("updated_desc");
   const [ratingMin, setRatingMin] = useState<string>("");
   const [ratingMax, setRatingMax] = useState<string>("");
+  const [galleryAspect, setGalleryAspect] = useState<GalleryAspect>(loadInitialAspect);
+  const [viewMode, setViewMode] = useState<NodesViewMode>(loadInitialViewMode);
+  const [graphCenterId, setGraphCenterId] = useState<string | null>(null);
+  const [graphDepth, setGraphDepth] = useState<number>(1);
+
+  const handleAspectChange = (next: GalleryAspect) => {
+    setGalleryAspect(next);
+    try {
+      window.localStorage.setItem(GALLERY_ASPECT_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleViewModeChange = (next: NodesViewMode) => {
+    setViewMode(next);
+    try {
+      window.localStorage.setItem(VIEW_MODE_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
 
   const [showCreate, setShowCreate] = useState(false);
   const [newTitle, setNewTitle] = useState("");
@@ -58,6 +126,36 @@ export function NodesPage() {
         rating_max: ratingMax ? Number(ratingMax) : undefined,
         sort,
       }),
+    enabled: viewMode !== "graph",
+  });
+
+  const graphQuery = useQuery({
+    queryKey: [
+      "graph",
+      {
+        q,
+        type_key: selectedType,
+        lifecycle_state: lifecycle,
+        tag: selectedTag,
+        rating_min: ratingMin,
+        rating_max: ratingMax,
+        center_node_id: graphCenterId,
+        depth: graphDepth,
+      },
+    ],
+    queryFn: () =>
+      api.getGraph({
+        q: q.trim() || undefined,
+        type_key: selectedType || undefined,
+        lifecycle_state: lifecycle,
+        tag: selectedTag || undefined,
+        rating_min: ratingMin ? Number(ratingMin) : undefined,
+        rating_max: ratingMax ? Number(ratingMax) : undefined,
+        center_node_id: graphCenterId,
+        depth: graphDepth,
+        max_nodes: 200,
+      }),
+    enabled: viewMode === "graph",
   });
 
   const createMutation = useMutation({
@@ -107,10 +205,88 @@ export function NodesPage() {
             通用节点 · 自定义 Schema · 双向链接 · 双轨本地/托管资源
           </p>
         </div>
-        <Button onClick={() => setShowCreate(true)}>
-          <Plus className="h-4 w-4" />
-          新建节点
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            className="inline-flex items-center rounded-lg border border-slate-200 bg-white p-0.5 text-xs"
+            role="group"
+            aria-label="视图切换"
+          >
+            <button
+              type="button"
+              onClick={() => handleViewModeChange("gallery")}
+              aria-pressed={viewMode === "gallery"}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 cursor-pointer transition ${
+                viewMode === "gallery"
+                  ? "bg-slate-900 text-white"
+                  : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" /> 画廊
+            </button>
+            <button
+              type="button"
+              onClick={() => handleViewModeChange("table")}
+              aria-pressed={viewMode === "table"}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 cursor-pointer transition ${
+                viewMode === "table"
+                  ? "bg-slate-900 text-white"
+                  : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              <Table2 className="h-3.5 w-3.5" /> 表格
+            </button>
+            <button
+              type="button"
+              onClick={() => handleViewModeChange("graph")}
+              aria-pressed={viewMode === "graph"}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 cursor-pointer transition ${
+                viewMode === "graph"
+                  ? "bg-slate-900 text-white"
+                  : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              <Network className="h-3.5 w-3.5" /> 图谱
+            </button>
+          </div>
+          {viewMode === "gallery" && (
+            <div
+              className="inline-flex items-center rounded-lg border border-slate-200 bg-white p-0.5 text-xs"
+              role="group"
+              aria-label="封面版式切换"
+            >
+              <button
+                type="button"
+                onClick={() => handleAspectChange("landscape")}
+                aria-pressed={galleryAspect === "landscape"}
+                title="横版封面 (16:9)"
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 cursor-pointer transition ${
+                  galleryAspect === "landscape"
+                    ? "bg-indigo-600 text-white"
+                    : "text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                <RectangleHorizontal className="h-3.5 w-3.5" /> 横版
+              </button>
+              <button
+                type="button"
+                onClick={() => handleAspectChange("portrait")}
+                aria-pressed={galleryAspect === "portrait"}
+                title="竖版封面 (2:3)"
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 cursor-pointer transition ${
+                  galleryAspect === "portrait"
+                    ? "bg-indigo-600 text-white"
+                    : "text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                <RectangleVertical className="h-3.5 w-3.5" /> 竖版
+              </button>
+            </div>
+          )}
+          <Button onClick={() => setShowCreate(true)}>
+            <Plus className="h-4 w-4" />
+            新建节点
+          </Button>
+        </div>
       </div>
 
       {/* Search & Filter Bar */}
@@ -224,16 +400,23 @@ export function NodesPage() {
 
         {tags.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-100">
-            <TagIcon className="h-3.5 w-3.5 text-slate-400 mr-1" />
-            {selectedTag && (
-              <button
-                type="button"
-                onClick={() => setSelectedTag("")}
-                className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2 py-0.5 text-xs text-rose-700 cursor-pointer"
-              >
-                清除标签 <X className="h-3 w-3" />
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={!selectedTag}
+              onClick={() => setSelectedTag("")}
+              title={selectedTag ? `清除已选标签 (#${selectedTag})` : "未选中标签"}
+              aria-label={selectedTag ? "清除当前标签筛选" : "标签筛选（当前未选中）"}
+              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition ${
+                selectedTag
+                  ? "bg-emerald-50 text-emerald-600 hover:bg-emerald-100 cursor-pointer"
+                  : "bg-transparent text-slate-400 cursor-default"
+              }`}
+            >
+              <TagIcon
+                className="h-3.5 w-3.5"
+                fill={selectedTag ? "currentColor" : "none"}
+              />
+            </button>
             {tags.slice(0, 20).map((t) => (
               <button
                 key={t.id}
@@ -252,8 +435,17 @@ export function NodesPage() {
         )}
       </Card>
 
-      {/* Gallery Grid */}
-      {nodesQuery.isLoading ? (
+      {/* Unified Multi-View Output: Gallery | Table | Graph */}
+      {viewMode === "graph" ? (
+        <NodesGraphView
+          graph={graphQuery.data}
+          loading={graphQuery.isLoading}
+          centerNodeId={graphCenterId}
+          depth={graphDepth}
+          onFocusNode={(nid) => setGraphCenterId(nid)}
+          onDepthChange={(d) => setGraphDepth(d)}
+        />
+      ) : nodesQuery.isLoading ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {[1, 2, 3].map((i) => (
             <Card key={i} className="h-44 animate-pulse bg-slate-100" />
@@ -266,71 +458,136 @@ export function NodesPage() {
             点击右上角「新建节点」，或到「设置 → 插件」扫描本地白名单目录自动入库。
           </p>
         </Card>
+      ) : viewMode === "table" ? (
+        <NodesTableView
+          nodes={nodes}
+          selectedSchema={schemas.find((s) => s.type_key === selectedType)}
+          sort={sort}
+          onSortChange={setSort}
+        />
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {nodes.map((node) => (
-            <Card
-              key={node.id}
-              onClick={() => navigate(`/nodes/${node.id}`)}
-              className="group cursor-pointer overflow-hidden transition hover:border-indigo-300 hover:shadow-md flex flex-col justify-between"
-            >
-              <div className="p-4 space-y-2.5">
-                <div className="flex items-start justify-between gap-2">
-                  <Badge tone="indigo">{node.type_key}</Badge>
-                  <div className="flex items-center gap-1.5">
-                    {node.average_tag_rating !== null && (
-                      <Badge tone="amber">
-                        <Star className="h-3 w-3 fill-amber-500 text-amber-500" />
-                        {node.average_tag_rating.toFixed(1)}
-                      </Badge>
+        <div
+          className={
+            galleryAspect === "portrait"
+              ? "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4"
+              : "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4"
+          }
+        >
+          {nodes.map((node) => {
+            const coverId = resolveCardCoverId(node, galleryAspect);
+            const extRef = parseExternalRef(node.properties);
+            const steamUri = buildSteamLaunchUri(extRef);
+
+            return (
+              <Card
+                key={node.id}
+                onClick={() => navigate(`/nodes/${node.id}`)}
+                className="group cursor-pointer overflow-hidden transition hover:border-indigo-300 hover:shadow-md flex flex-col justify-between"
+              >
+                <div>
+                  {coverId ? (
+                    <div
+                      className={`relative w-full overflow-hidden bg-slate-100 border-b border-slate-100 ${
+                        galleryAspect === "portrait" ? "aspect-[2/3]" : "aspect-video"
+                      }`}
+                    >
+                      <img
+                        src={`/api/v1/resources/${coverId}/stream`}
+                        alt={`${node.title} 封面`}
+                        loading="lazy"
+                        className="h-full w-full object-cover object-center transition duration-300 group-hover:scale-[1.02]"
+                      />
+                    </div>
+                  ) : galleryAspect === "portrait" ? (
+                    <div className="aspect-[2/3] w-full bg-gradient-to-br from-slate-100 to-slate-200/70 border-b border-slate-100 flex items-center justify-center text-slate-400">
+                      <LayoutGrid className="h-8 w-8 opacity-40" />
+                    </div>
+                  ) : null}
+
+                  <div className="p-4 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <Badge tone="indigo">{node.type_key}</Badge>
+                      <div className="flex items-center gap-1.5">
+                        {node.average_tag_rating !== null && (
+                          <Badge tone="amber">
+                            <Star className="h-3 w-3 fill-amber-500 text-amber-500" />
+                            {node.average_tag_rating.toFixed(1)}
+                          </Badge>
+                        )}
+                        {node.lifecycle_state !== "active" && (
+                          <Badge tone={node.lifecycle_state === "inbox" ? "amber" : "slate"}>
+                            {node.lifecycle_state}
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Independent square icon positioned top-left above node title */}
+                    {node.icon_resource_id && (
+                      <div className="pt-0.5">
+                        <img
+                          src={`/api/v1/resources/${node.icon_resource_id}/stream`}
+                          alt={`${node.title} 图标`}
+                          loading="lazy"
+                          className="h-7 w-7 rounded-md border border-slate-200/80 bg-white object-contain shadow-xs"
+                        />
+                      </div>
                     )}
-                    {node.lifecycle_state !== "active" && (
-                      <Badge tone={node.lifecycle_state === "inbox" ? "amber" : "slate"}>
-                        {node.lifecycle_state}
-                      </Badge>
+
+                    <h2 className="text-base font-semibold text-slate-900 group-hover:text-indigo-600 line-clamp-2">
+                      {node.title}
+                    </h2>
+                    {node.summary && (
+                      <p className="text-xs text-slate-600 line-clamp-3">{node.summary}</p>
+                    )}
+                    {node.tags.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-1">
+                        {node.tags.slice(0, 5).map((t) => (
+                          <span
+                            key={t.id}
+                            className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-700"
+                            style={
+                              t.category_color
+                                ? { borderLeft: `3px solid ${t.category_color}` }
+                                : undefined
+                            }
+                          >
+                            #{t.name}
+                            {t.rating != null && (
+                              <strong className="text-amber-600">{t.rating}</strong>
+                            )}
+                          </span>
+                        ))}
+                      </div>
                     )}
                   </div>
                 </div>
-                <h2 className="text-base font-semibold text-slate-900 group-hover:text-indigo-600 line-clamp-2">
-                  {node.title}
-                </h2>
-                {node.summary && (
-                  <p className="text-xs text-slate-600 line-clamp-3">{node.summary}</p>
-                )}
-                {node.tags.length > 0 && (
-                  <div className="flex flex-wrap gap-1 pt-1">
-                    {node.tags.slice(0, 5).map((t) => (
-                      <span
-                        key={t.id}
-                        className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-700"
-                        style={
-                          t.category_color
-                            ? { borderLeft: `3px solid ${t.category_color}` }
-                            : undefined
-                        }
+                <div className="border-t border-slate-100 px-4 py-2.5 flex items-center justify-between text-xs text-slate-500 bg-slate-50/50">
+                  <span className="inline-flex items-center gap-3">
+                    <span className="inline-flex items-center gap-1">
+                      <Paperclip className="h-3.5 w-3.5" /> {node.resource_count}
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <Link2 className="h-3.5 w-3.5" /> {node.link_count}
+                    </span>
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {steamUri && (
+                      <a
+                        href={steamUri}
+                        onClick={(e) => e.stopPropagation()}
+                        className="inline-flex items-center gap-1 rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100"
+                        title="通过 Steam 启动"
                       >
-                        #{t.name}
-                        {t.rating != null && (
-                          <strong className="text-amber-600">{t.rating}</strong>
-                        )}
-                      </span>
-                    ))}
+                        <Play className="h-3 w-3" /> 启动
+                      </a>
+                    )}
+                    <span>{new Date(node.updated_at_utc).toLocaleDateString()}</span>
                   </div>
-                )}
-              </div>
-              <div className="border-t border-slate-100 px-4 py-2.5 flex items-center justify-between text-xs text-slate-500 bg-slate-50/50">
-                <span className="inline-flex items-center gap-3">
-                  <span className="inline-flex items-center gap-1">
-                    <Paperclip className="h-3.5 w-3.5" /> {node.resource_count}
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <Link2 className="h-3.5 w-3.5" /> {node.link_count}
-                  </span>
-                </span>
-                <span>{new Date(node.updated_at_utc).toLocaleDateString()}</span>
-              </div>
-            </Card>
-          ))}
+                </div>
+              </Card>
+            );
+          })}
         </div>
       )}
 

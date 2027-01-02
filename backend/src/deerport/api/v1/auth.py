@@ -14,6 +14,7 @@ from deerport.api.deps import (
     require_owner_session,
 )
 from deerport.services.auth_service import ALL_SCOPES, Principal
+from deerport.services.storage_service import is_loopback_ip
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -58,11 +59,15 @@ def auth_status(
             }
         except Exception:
             authenticated = False
+    client_ip = request.client.host if request.client else None
     return {
         "initialized": initialized,
         "authenticated": authenticated,
         "actor": actor,
         "lan_mode": container.settings.allow_lan,
+        "host_open_available": bool(
+            container.settings.allow_host_open and is_loopback_ip(client_ip)
+        ),
         "available_scopes": ALL_SCOPES,
     }
 

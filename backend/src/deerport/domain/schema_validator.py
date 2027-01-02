@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 from typing import Any
+from urllib.parse import urlsplit
 
 from deerport.domain.errors import ValidationError
 
@@ -174,7 +175,20 @@ def _validate_single_value(key: str, value: Any, spec: dict[str, Any]) -> Any:
         if "url" in value and value["url"] is not None:
             if not isinstance(value["url"], str):
                 raise ValidationError("external_id.url must be a string")
-            result["url"] = value["url"].strip()
+            cleaned_url = value["url"].strip()
+            if cleaned_url:
+                try:
+                    parsed = urlsplit(cleaned_url)
+                    hostname = parsed.hostname
+                except ValueError as exc:
+                    raise ValidationError(
+                        "external_id.url is not a valid absolute http:// or https:// URL"
+                    ) from exc
+                if parsed.scheme.lower() not in ("http", "https") or not hostname:
+                    raise ValidationError(
+                        "external_id.url must be an absolute http:// or https:// URL"
+                    )
+                result["url"] = cleaned_url
         return result
 
     if ftype == "string_list":

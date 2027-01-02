@@ -92,11 +92,15 @@ def delete_root(
 def browse_root(
     root_id: str,
     rel_path: str = "",
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     _principal: Principal = Depends(require_scope("read:resources")),
     container: AppContainer = Depends(get_container),
     session: Session = Depends(get_db_session),
 ) -> dict:
-    return container.storage_service.browse_root(session, root_id, rel_path=rel_path)
+    return container.storage_service.browse_root(
+        session, root_id, rel_path=rel_path, limit=limit, offset=offset
+    )
 
 
 # --- Resources ---

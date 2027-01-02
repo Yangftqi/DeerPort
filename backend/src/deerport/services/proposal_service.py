@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select, text
@@ -9,10 +10,25 @@ from sqlalchemy.orm import Session
 
 from deerport.domain.errors import ConflictError, NotFoundError, ValidationError
 from deerport.domain.schema_validator import validate_properties_against_schema
-from deerport.infra.models import AuditLog, Node, NodeLink, Proposal, Resource, utc_now
+from deerport.infra.filesystem import resolve_safe_path_under_root
+from deerport.infra.models import (
+    AuditLog,
+    LibraryRoot,
+    Node,
+    NodeLink,
+    Proposal,
+    Resource,
+    utc_now,
+)
 from deerport.services.node_service import NodeService
 
-VALID_PROPOSAL_ACTIONS = {"create_node", "update_node", "create_link", "attach_tags"}
+VALID_PROPOSAL_ACTIONS = {
+    "create_node",
+    "update_node",
+    "create_link",
+    "attach_tags",
+    "attach_resource",
+}
 
 
 def _serialize_dt(value: Any) -> str | None:
@@ -25,8 +41,11 @@ def _serialize_dt(value: Any) -> str | None:
 class ProposalService:
     """Handles AI/automation proposals, field-level diffs, human approval, and AuditLog rollback."""
 
-    def __init__(self, node_service: NodeService) -> None:
+    def __init__(
+        self, node_service: NodeService, storage_service: Any | None = None
+    ) -> None:
         self.node_service = node_service
+        self.storage_service = storage_service
 
     def create_proposal(
         self,
@@ -70,6 +89,15 @@ class ProposalService:
                 merged = dict(node.properties_json or {})
                 merged.update(payload["properties"])
                 validate_properties_against_schema(merged, schema.fields_schema_json or {})
+            for field, label in (
+                ("cover_resource_id", "Cover"),
+                ("cover_portrait_resource_id", "Portrait cover"),
+                ("icon_resource_id", "Icon"),
+            ):
+                if payload.get(field) is not None:
+                    self.node_service._validate_image_resource(
+                        session, str(payload[field]), label=label
+                    )
             diff_preview = self._compute_update_diff(before, payload)
 
         elif action_type == "create_link":
@@ -107,6 +135,43 @@ class ProposalService:
             merged_tags = sorted(set(before["tag_names"]) | {t.strip() for t in tags if t.strip()})
             diff_preview = {"tags": {"before": before["tag_names"], "after": merged_tags}}
 
+        elif action_type == "attach_resource":
+            if not target_node_id:
+                raise ValidationError("attach_resource proposal requires target_node_id")
+            node = session.get(Node, target_node_id)
+            if node is None:
+                raise NotFoundError(f"Target node '{target_node_id}' not found")
+            root_id = str(payload.get("root_id", "")).strip()
+            rel_path = str(payload.get("rel_path", "")).strip()
+            role = str(payload.get("role", "primary")).strip() or "primary"
+            if not root_id or not rel_path:
+                raise ValidationError("attach_resource proposal requires 'root_id' and 'rel_path'")
+            root = session.get(LibraryRoot, root_id)
+            if root is None:
+                raise NotFoundError(f"Library root '{root_id}' not found")
+            if not root.enabled:
+                raise ValidationError(f"Library root '{root.name}' is disabled")
+            abs_file, norm_rel = resolve_safe_path_under_root(Path(root.abs_path), rel_path)
+            if not abs_file.exists() or not abs_file.is_file():
+                raise NotFoundError(f"File not found inside library root: {rel_path}")
+            payload = {
+                "root_id": root.id,
+                "rel_path": norm_rel,
+                "role": role,
+                "display_name": abs_file.name,
+            }
+            diff_preview = {
+                "attach_resource": {
+                    "target_node_id": node.id,
+                    "target_title": node.title,
+                    "root_id": root.id,
+                    "root_name": root.name,
+                    "rel_path": norm_rel,
+                    "display_name": abs_file.name,
+                    "role": role,
+                }
+            }
+
         row = Proposal(
             action_type=action_type,
             target_node_id=target_node_id,
@@ -124,9 +189,25 @@ class ProposalService:
     @staticmethod
     def _compute_update_diff(before: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         changes: dict[str, Any] = {}
-        for field in ("title", "summary", "markdown_body", "type_key", "lifecycle_state"):
+        for field in (
+            "title",
+            "summary",
+            "markdown_body",
+            "type_key",
+            "lifecycle_state",
+            "cover_resource_id",
+            "cover_portrait_resource_id",
+            "icon_resource_id",
+        ):
             if field in payload and payload[field] is not None and payload[field] != before.get(field):
                 changes[field] = {"before": before.get(field), "after": payload[field]}
+        for clear_flag, target_field in (
+            ("clear_cover", "cover_resource_id"),
+            ("clear_cover_portrait", "cover_portrait_resource_id"),
+            ("clear_icon", "icon_resource_id"),
+        ):
+            if payload.get(clear_flag) and before.get(target_field) is not None:
+                changes[target_field] = {"before": before.get(target_field), "after": None}
         if "properties" in payload and payload["properties"] is not None:
             before_props = dict(before.get("properties") or {})
             after_props = dict(before_props)
@@ -196,6 +277,12 @@ class ProposalService:
                 properties=payload.get("properties"),
                 merge_properties=True,
                 lifecycle_state=payload.get("lifecycle_state"),
+                cover_resource_id=payload.get("cover_resource_id"),
+                clear_cover=bool(payload.get("clear_cover", False)),
+                cover_portrait_resource_id=payload.get("cover_portrait_resource_id"),
+                clear_cover_portrait=bool(payload.get("clear_cover_portrait", False)),
+                icon_resource_id=payload.get("icon_resource_id"),
+                clear_icon=bool(payload.get("clear_icon", False)),
                 tags=payload.get("tags"),
                 add_tags=payload.get("add_tags"),
                 tag_ratings=payload.get("tag_ratings"),
@@ -229,6 +316,37 @@ class ProposalService:
                 actor_type="user",
                 actor_id=reviewer,
                 proposal_id=prop.id,
+            )
+
+        elif prop.action_type == "attach_resource":
+            if not prop.target_node_id:
+                raise ValidationError("Proposal missing target_node_id")
+            if self.storage_service is None:
+                raise ValidationError("Storage service is unavailable to apply attach_resource")
+            applied_result = self.storage_service.link_local_file(
+                session,
+                root_id=payload["root_id"],
+                rel_path=payload["rel_path"],
+                node_id=prop.target_node_id,
+                role=payload.get("role", "primary"),
+                commit=False,
+            )
+            session.add(
+                AuditLog(
+                    actor_type="user",
+                    actor_id=reviewer,
+                    action="resource.attach",
+                    entity_type="node",
+                    entity_id=prop.target_node_id,
+                    before_snapshot_json=None,
+                    after_snapshot_json={
+                        "resource_id": applied_result["id"],
+                        "root_id": payload["root_id"],
+                        "rel_path": payload["rel_path"],
+                        "role": payload.get("role", "primary"),
+                    },
+                    proposal_id=prop.id,
+                )
             )
 
         prop.status = "approved"
@@ -324,6 +442,8 @@ class ProposalService:
             "markdown_body",
             "lifecycle_state",
             "cover_resource_id",
+            "cover_portrait_resource_id",
+            "icon_resource_id",
         ):
             if before.get(field) != after.get(field):
                 changed.add(field)
@@ -414,7 +534,14 @@ class ProposalService:
                 "markdown_body",
                 "lifecycle_state",
                 "cover_resource_id",
+                "cover_portrait_resource_id",
+                "icon_resource_id",
             )
+            visual_clear_flags = {
+                "cover_resource_id": "clear_cover",
+                "cover_portrait_resource_id": "clear_cover_portrait",
+                "icon_resource_id": "clear_icon",
+            }
             for field in scalar_fields:
                 b_val = before.get(field)
                 a_val = after.get(field)
@@ -436,22 +563,22 @@ class ProposalService:
                         }
                     )
                 else:
-                    if field == "cover_resource_id":
+                    if field in visual_clear_flags:
                         if b_val is None:
-                            update_kwargs["clear_cover"] = True
+                            update_kwargs[visual_clear_flags[field]] = True
                         else:
                             if session.get(Resource, b_val) is None:
                                 conflicts.append(
                                     {
-                                        "field": "cover_resource_id",
+                                        "field": field,
                                         "expected_after": a_val,
                                         "current": c_val,
                                         "before": b_val,
-                                        "reason": "Referenced cover resource no longer exists",
+                                        "reason": f"Referenced visual resource for '{field}' no longer exists",
                                     }
                                 )
                                 continue
-                            update_kwargs["cover_resource_id"] = b_val
+                            update_kwargs[field] = b_val
                     else:
                         update_kwargs[field] = b_val
                     reverted_fields.append(field)

@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FolderOpen, KeyRound, Play, Puzzle, Tags, Trash2 } from "lucide-react";
+import { Bot, FolderOpen, Gamepad2, KeyRound, Play, Puzzle, Tags, Trash2 } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
 import { Badge, Button, Card, Input } from "@/components/ui/primitives";
 import { SchemaFormRenderer } from "@/plugins/SchemaFormRenderer";
@@ -16,7 +16,27 @@ const ALL_SCOPES = [
 
 export function SettingsPage() {
   const queryClient = useQueryClient();
-  const [section, setSection] = useState<"roots" | "tokens" | "plugins" | "tags">("roots");
+  const [section, setSection] = useState<"roots" | "tokens" | "llm" | "plugins" | "tags">("roots");
+
+  // BYOK LLM provider form
+  const [editingLlmId, setEditingLlmId] = useState<string | null>(null);
+  const [llmName, setLlmName] = useState("");
+  const [llmType, setLlmType] = useState<"openai_compatible" | "gemini" | "ollama">(
+    "openai_compatible"
+  );
+  const [llmBaseUrl, setLlmBaseUrl] = useState("");
+  const [llmApiKey, setLlmApiKey] = useState("");
+  const [llmModel, setLlmModel] = useState("");
+  const [llmStatusMsg, setLlmStatusMsg] = useState<string | null>(null);
+  const [llmErrorMsg, setLlmErrorMsg] = useState<string | null>(null);
+
+  const resetLlmForm = () => {
+    setEditingLlmId(null);
+    setLlmName("");
+    setLlmBaseUrl("");
+    setLlmApiKey("");
+    setLlmModel("");
+  };
 
   // Tag category form
   const [catName, setCatName] = useState("");
@@ -43,6 +63,14 @@ export function SettingsPage() {
   const tagCategoriesQuery = useQuery({
     queryKey: ["tag-categories"],
     queryFn: api.listTagCategories,
+  });
+  const llmProvidersQuery = useQuery({
+    queryKey: ["llm-providers"],
+    queryFn: api.listLlmProviders,
+  });
+  const llmRoutesQuery = useQuery({
+    queryKey: ["llm-routes"],
+    queryFn: api.listLlmRoutes,
   });
 
   const createCategoryMutation = useMutation({
@@ -82,6 +110,115 @@ export function SettingsPage() {
     onSuccess: (res) => {
       setScanResult(`扫描完成：新增 ${String(res.scanned_count ?? 0)} 条暂存草稿至收件箱`);
       queryClient.invalidateQueries({ queryKey: ["nodes"] });
+    },
+  });
+
+  const steamImportMutation = useMutation({
+    mutationFn: (rootId: string) =>
+      api.runImporter("deerport.builtin.steam-local-importer", "steam_library_importer", {
+        root_id: rootId,
+      }),
+    onSuccess: (res) => {
+      setScanResult(
+        `Steam 离线导入完成：新增 ${String(res.created_count ?? 0)} 款游戏草稿，跳过已存在 ${String(
+          res.skipped_existing ?? 0
+        )} 款`
+      );
+      queryClient.invalidateQueries({ queryKey: ["nodes"] });
+      queryClient.invalidateQueries({ queryKey: ["proposals"] });
+    },
+    onError: (err) => setRootError(err instanceof ApiError ? err.message : "Steam 导入失败"),
+  });
+
+  const saveLlmMutation = useMutation({
+    mutationFn: () => {
+      if (editingLlmId) {
+        const body: Parameters<typeof api.updateLlmProvider>[1] = {
+          name: llmName.trim(),
+          default_model: llmModel.trim(),
+        };
+        if (llmBaseUrl.trim()) body.base_url = llmBaseUrl.trim();
+        if (llmApiKey.trim()) body.api_key = llmApiKey.trim();
+        return api.updateLlmProvider(editingLlmId, body);
+      }
+      return api.createLlmProvider({
+        name: llmName.trim(),
+        provider_type: llmType,
+        base_url: llmBaseUrl.trim() || undefined,
+        api_key: llmApiKey.trim() || undefined,
+        default_model: llmModel.trim(),
+      });
+    },
+    onMutate: () => {
+      setLlmStatusMsg(null);
+      setLlmErrorMsg(null);
+    },
+    onSuccess: () => {
+      const wasEdit = Boolean(editingLlmId);
+      resetLlmForm();
+      setLlmErrorMsg(null);
+      setLlmStatusMsg(wasEdit ? "模型 Provider 已更新" : "模型 Provider 已加密保存");
+      queryClient.invalidateQueries({ queryKey: ["llm-providers"] });
+      queryClient.invalidateQueries({ queryKey: ["llm-routes"] });
+    },
+    onError: (err) => {
+      setLlmStatusMsg(null);
+      setLlmErrorMsg(err instanceof ApiError ? err.message : "保存 Provider 失败");
+    },
+  });
+
+  const deleteLlmMutation = useMutation({
+    mutationFn: (id: string) => api.deleteLlmProvider(id),
+    onMutate: () => {
+      setLlmStatusMsg(null);
+      setLlmErrorMsg(null);
+    },
+    onSuccess: (_data, deletedId) => {
+      if (editingLlmId === deletedId) resetLlmForm();
+      setLlmStatusMsg("已删除模型 Provider");
+      queryClient.invalidateQueries({ queryKey: ["llm-providers"] });
+      queryClient.invalidateQueries({ queryKey: ["llm-routes"] });
+    },
+    onError: (err) => {
+      setLlmStatusMsg(null);
+      setLlmErrorMsg(err instanceof ApiError ? err.message : "删除 Provider 失败");
+    },
+  });
+
+  const testLlmMutation = useMutation({
+    mutationFn: (id: string) => api.testLlmProvider(id),
+    onMutate: () => {
+      setLlmStatusMsg(null);
+      setLlmErrorMsg(null);
+    },
+    onSuccess: (res) => {
+      setLlmErrorMsg(null);
+      setLlmStatusMsg(`连通测试成功 (${res.model})：${res.reply_preview || "OK"}`);
+    },
+    onError: (err) => {
+      setLlmStatusMsg(null);
+      setLlmErrorMsg(err instanceof ApiError ? err.message : "连通测试失败");
+    },
+  });
+
+  const upsertRouteMutation = useMutation({
+    mutationFn: (args: { taskType: string; providerId: string | null; modelName?: string }) =>
+      api.upsertLlmRoute(args.taskType, {
+        provider_id: args.providerId,
+        model_name: args.modelName ?? "",
+      }),
+    onMutate: () => {
+      setLlmStatusMsg(null);
+      setLlmErrorMsg(null);
+    },
+    onSuccess: () => {
+      setLlmErrorMsg(null);
+      setLlmStatusMsg("任务路由已更新");
+      queryClient.invalidateQueries({ queryKey: ["llm-routes"] });
+    },
+    onError: (err) => {
+      setLlmStatusMsg(null);
+      setLlmErrorMsg(err instanceof ApiError ? err.message : "更新任务路由失败");
     },
   });
 
@@ -152,6 +289,13 @@ export function SettingsPage() {
         </Button>
         <Button
           size="sm"
+          variant={section === "llm" ? "primary" : "ghost"}
+          onClick={() => setSection("llm")}
+        >
+          <Bot className="h-3.5 w-3.5" /> AI 模型 (BYOK)
+        </Button>
+        <Button
+          size="sm"
           variant={section === "plugins" ? "primary" : "ghost"}
           onClick={() => setSection("plugins")}
         >
@@ -198,7 +342,7 @@ export function SettingsPage() {
                     {root.online ? "在线" : "离线"}
                   </Badge>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <Button
                     size="sm"
                     variant="outline"
@@ -206,6 +350,14 @@ export function SettingsPage() {
                     onClick={() => scanRootMutation.mutate(root.id)}
                   >
                     <Play className="h-3.5 w-3.5" /> 扫描入暂存箱
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={steamImportMutation.isPending}
+                    onClick={() => steamImportMutation.mutate(root.id)}
+                  >
+                    <Gamepad2 className="h-3.5 w-3.5" /> Steam 离线导入
                   </Button>
                   <Button
                     size="sm"
@@ -296,6 +448,160 @@ export function SettingsPage() {
               </Card>
             ))}
           </div>
+        </div>
+      )}
+
+      {section === "llm" && (
+        <div className="space-y-4">
+          <Card className="p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-slate-900">
+                {editingLlmId
+                  ? "编辑 BYOK 模型 Provider（留空 API Key 则保留原密钥）"
+                  : "添加 BYOK 模型 Provider（API Key 本地加密存储，绝不回传明文）"}
+              </h2>
+              {editingLlmId && (
+                <Button size="sm" variant="ghost" onClick={resetLlmForm}>
+                  取消编辑
+                </Button>
+              )}
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (llmName.trim() && llmModel.trim()) saveLlmMutation.mutate();
+              }}
+              className="grid grid-cols-1 sm:grid-cols-2 gap-2.5"
+            >
+              <Input
+                placeholder="名称，如：Local Ollama / OpenAI / Gemini"
+                value={llmName}
+                onChange={(e) => setLlmName(e.target.value)}
+              />
+              <select
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm disabled:bg-slate-100"
+                value={llmType}
+                disabled={Boolean(editingLlmId)}
+                onChange={(e) =>
+                  setLlmType(e.target.value as "openai_compatible" | "gemini" | "ollama")
+                }
+              >
+                <option value="openai_compatible">OpenAI 兼容协议</option>
+                <option value="gemini">Google Gemini 原生协议</option>
+                <option value="ollama">本地 Ollama（离线免 Key）</option>
+              </select>
+              <Input
+                placeholder="默认模型名，如：gpt-4o-mini / gemini-2.5-flash / qwen2.5"
+                value={llmModel}
+                onChange={(e) => setLlmModel(e.target.value)}
+              />
+              <Input
+                placeholder="Base URL（可选，留空使用协议默认地址）"
+                value={llmBaseUrl}
+                onChange={(e) => setLlmBaseUrl(e.target.value)}
+              />
+              <Input
+                type="password"
+                placeholder={
+                  editingLlmId
+                    ? "新 API Key（留空保持原密钥不变）"
+                    : llmType === "ollama"
+                    ? "API Key（Ollama 通常留空）"
+                    : "API Key"
+                }
+                value={llmApiKey}
+                onChange={(e) => setLlmApiKey(e.target.value)}
+              />
+              <Button type="submit" disabled={saveLlmMutation.isPending}>
+                {editingLlmId ? "更新 Provider" : "保存 Provider"}
+              </Button>
+            </form>
+            {llmStatusMsg && <p className="text-xs text-emerald-700">{llmStatusMsg}</p>}
+            {llmErrorMsg && <p className="text-xs text-rose-600">{llmErrorMsg}</p>}
+          </Card>
+
+          <div className="space-y-2">
+            {(llmProvidersQuery.data?.items ?? []).map((pv) => (
+              <Card key={pv.id} className="p-3.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-medium text-slate-900">{pv.name}</span>
+                    <Badge tone="indigo">{pv.provider_type}</Badge>
+                    <Badge tone="slate">{pv.default_model}</Badge>
+                    {pv.api_key_masked && (
+                      <code className="text-[11px] text-slate-500">{pv.api_key_masked}</code>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-500">{pv.base_url}</p>
+                </div>
+                <div className="flex gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setEditingLlmId(pv.id);
+                      setLlmName(pv.name);
+                      setLlmType(pv.provider_type);
+                      setLlmBaseUrl(pv.base_url);
+                      setLlmModel(pv.default_model);
+                      setLlmApiKey("");
+                      setLlmStatusMsg(null);
+                      setLlmErrorMsg(null);
+                    }}
+                  >
+                    编辑
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={testLlmMutation.isPending}
+                    onClick={() => testLlmMutation.mutate(pv.id)}
+                  >
+                    连通测试
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="text-rose-600"
+                    onClick={() => deleteLlmMutation.mutate(pv.id)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </Card>
+            ))}
+          </div>
+
+          <Card className="p-4 space-y-3">
+            <h2 className="text-sm font-semibold text-slate-900">按任务场景路由分配</h2>
+            <div className="space-y-2">
+              {(llmRoutesQuery.data?.items ?? []).map((rt) => (
+                <div
+                  key={rt.task_type}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-2.5 text-xs"
+                >
+                  <span className="font-medium text-slate-800">{rt.task_type}</span>
+                  <select
+                    className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs"
+                    value={rt.provider_id ?? ""}
+                    onChange={(e) =>
+                      upsertRouteMutation.mutate({
+                        taskType: rt.task_type,
+                        providerId: e.target.value || null,
+                      })
+                    }
+                  >
+                    <option value="">（自动选择首个可用 Provider）</option>
+                    {(llmProvidersQuery.data?.items ?? []).map((pv) => (
+                      <option key={pv.id} value={pv.id}>
+                        {pv.name} ({pv.default_model})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ))}
+            </div>
+          </Card>
         </div>
       )}
 

@@ -1,0 +1,51 @@
+{
+  "plugin_id": "deerport.builtin.steam-local-importer",
+  "name": "Steam Local Library & Offline Cache Importer",
+  "version": "0.1.0",
+  "api_version": "2.0",
+  "description": "Offline importer for local Steam libraries (VDF/ACF manifests + librarycache landscape/portrait covers and icons).",
+  "runtime": "python_inproc",
+  "entrypoint": "plugin:register",
+  "capabilities": [
+    {
+      "type": "importer",
+      "id": "steam_library_importer",
+      "title": "Steam 本地库与离线封面/图标导入",
+      "description": "离线解析白名单 Steam 目录中的 appmanifest_*.acf 与 appcache/librarycache，自动生成带横竖封面、图标与 Steam 外部引用的收件箱草稿。"
+    }
+  ],
+  "permissions": [
+    "fs:read_library_roots",
+    "proposals:create"
+  ],
+  "hooks": [],
+  "node_type_schemas": [],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "ignore_appids": {
+        "type": "array",
+        "title": "跳过的 Steam AppID 列表",
+        "items": { "type": "string" },
+        "default": ["228980"]
+      },
+      "ignore_name_patterns": {
+        "type": "array",
+        "title": "跳过的非游戏名称通配符",
+        "items": { "type": "string" },
+        "default": ["Steamworks *", "Proton *", "Steam Linux Runtime*"]
+      },
+      "import_assets_to_vault": {
+        "type": "boolean",
+        "title": "将识别到的封面和图标复制到 Vault 托管（防止 Steam 清理缓存）",
+        "default": false
+      },
+      "propose_missing_visuals": {
+        "type": "boolean",
+        "title": "对已存在游戏若缺失封面/图标则提交补齐提案",
+        "default": true
+      }
+    }
+  },
+  "ui_slots": []
+}

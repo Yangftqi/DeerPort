@@ -13,7 +13,7 @@ from starlette.types import Receive, Scope, Send
 from deerport import __version__
 from deerport.api.deps import AppContainer, authenticate_request
 from deerport.api.middleware.network_guard import LocalLanNetworkGuardMiddleware
-from deerport.api.v1 import auth, nodes, plugins, proposals, resources
+from deerport.api.v1 import auth, copilot, llm, nodes, plugins, proposals, resources
 from deerport.config import Settings
 from deerport.domain.errors import AppError
 from deerport.infra.db import Database
@@ -22,6 +22,8 @@ from deerport.mcp.tool_registry import ToolRegistry
 from deerport.plugins.event_bus import EventBus
 from deerport.plugins.kernel import PluginKernel
 from deerport.services.auth_service import AuthService
+from deerport.services.copilot_service import CopilotService
+from deerport.services.llm_router import LlmRouterService
 from deerport.services.node_service import NodeService
 from deerport.services.proposal_service import ProposalService
 from deerport.services.storage_service import StorageService
@@ -39,7 +41,7 @@ def build_container(settings: Settings | None = None) -> AppContainer:
 
     node_service = NodeService()
     storage_service = StorageService(cfg, node_service=node_service)
-    proposal_service = ProposalService(node_service)
+    proposal_service = ProposalService(node_service, storage_service=storage_service)
     event_bus = EventBus()
     plugin_kernel = PluginKernel(
         db=db,
@@ -54,6 +56,14 @@ def build_container(settings: Settings | None = None) -> AppContainer:
         db=db,
         node_service=node_service,
         proposal_service=proposal_service,
+        storage_service=storage_service,
+    )
+    llm_router = LlmRouterService(cfg)
+    copilot_service = CopilotService(
+        db=db,
+        llm_router=llm_router,
+        tool_registry=tool_registry,
+        node_service=node_service,
     )
 
     return AppContainer(
@@ -66,6 +76,8 @@ def build_container(settings: Settings | None = None) -> AppContainer:
         event_bus=event_bus,
         plugin_kernel=plugin_kernel,
         tool_registry=tool_registry,
+        llm_router=llm_router,
+        copilot_service=copilot_service,
     )
 
 
@@ -151,6 +163,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     api_v1.include_router(resources.router)
     api_v1.include_router(proposals.router)
     api_v1.include_router(plugins.router)
+    api_v1.include_router(llm.router)
+    api_v1.include_router(copilot.router)
     app.include_router(api_v1)
 
     # Mount Streamable HTTP MCP gateway at /mcp (LAN/local authenticated)

@@ -10,6 +10,7 @@ from sqlalchemy import (
     JSON,
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -158,6 +159,18 @@ class Node(Base):
     cover_resource_id: Mapped[str | None] = mapped_column(
         String(32), ForeignKey("resources.id", ondelete="SET NULL"), nullable=True
     )
+    cover_portrait_resource_id: Mapped[str | None] = mapped_column(
+        String(32),
+        ForeignKey("resources.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    icon_resource_id: Mapped[str | None] = mapped_column(
+        String(32),
+        ForeignKey("resources.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     created_at_utc: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )
@@ -168,6 +181,12 @@ class Node(Base):
     schema: Mapped[NodeTypeSchema] = relationship("NodeTypeSchema")
     cover_resource: Mapped[Resource | None] = relationship(
         "Resource", foreign_keys=[cover_resource_id]
+    )
+    cover_portrait_resource: Mapped[Resource | None] = relationship(
+        "Resource", foreign_keys=[cover_portrait_resource_id]
+    )
+    icon_resource: Mapped[Resource | None] = relationship(
+        "Resource", foreign_keys=[icon_resource_id]
     )
 
 
@@ -303,6 +322,78 @@ class AuditLog(Base):
     )
     proposal_id: Mapped[str | None] = mapped_column(
         String(32), ForeignKey("proposals.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at_utc: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+
+class LlmProvider(Base):
+    __tablename__ = "llm_providers"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    name: Mapped[str] = mapped_column(String(120), nullable=False, unique=True)
+    provider_type: Mapped[str] = mapped_column(
+        String(32), nullable=False
+    )  # openai_compatible | gemini | ollama
+    base_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    api_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    api_key_last4: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    default_model: Mapped[str] = mapped_column(String(160), nullable=False)
+    timeout_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at_utc: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    updated_at_utc: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+
+class LlmRoute(Base):
+    __tablename__ = "llm_routes"
+
+    task_type: Mapped[str] = mapped_column(
+        String(32), primary_key=True
+    )  # fast_extract | copilot_chat | vision_caption
+    provider_id: Mapped[str | None] = mapped_column(
+        String(32), ForeignKey("llm_providers.id", ondelete="SET NULL"), nullable=True
+    )
+    model_name: Mapped[str] = mapped_column(String(160), default="", nullable=False)
+    max_tokens: Mapped[int] = mapped_column(Integer, default=2048, nullable=False)
+    temperature: Mapped[float] = mapped_column(Float, default=0.4, nullable=False)
+    updated_at_utc: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+
+class CopilotSession(Base):
+    __tablename__ = "copilot_sessions"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    title: Mapped[str] = mapped_column(String(200), default="New Chat", nullable=False)
+    created_at_utc: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    updated_at_utc: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+
+class CopilotMessage(Base):
+    __tablename__ = "copilot_messages"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    session_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("copilot_sessions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    role: Mapped[str] = mapped_column(String(16), nullable=False)  # user | assistant
+    content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    tool_trace_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON, default=list, nullable=False
+    )
+    referenced_node_id: Mapped[str | None] = mapped_column(
+        String(32), ForeignKey("nodes.id", ondelete="SET NULL"), nullable=True
     )
     created_at_utc: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False

@@ -250,4 +250,102 @@ def build_mcp_server(registry: ToolRegistry) -> MCPServer:
         except AppError as exc:
             _fail(exc.code, exc.message, exc.details)
 
+    @server.tool(title="List Whitelisted Library Roots", annotations=_READ_ONLY)
+    def list_library_roots() -> dict[str, Any]:
+        """List enabled whitelisted Library Roots (never exposes raw host absolute paths)."""
+        try:
+            return registry.list_library_roots(_resolve_principal())
+        except AppError as exc:
+            _fail(exc.code, exc.message, exc.details)
+
+    @server.tool(title="Browse Library Root Directory", annotations=_READ_ONLY)
+    def browse_library_root(
+        root_id: Annotated[str, Field(min_length=1, description="Whitelisted LibraryRoot ID")],
+        rel_path: Annotated[
+            str, Field(max_length=1024, description="Relative path inside the library root")
+        ] = "",
+        limit: Annotated[int, Field(ge=1, le=500, description="Max directory entries to return")] = 100,
+        offset: Annotated[int, Field(ge=0, description="Zero-based offset for pagination")] = 0,
+    ) -> dict[str, Any]:
+        """Safely list files and folders under an enabled whitelisted Library Root."""
+        try:
+            return registry.browse_library_root(
+                _resolve_principal(),
+                root_id=root_id,
+                rel_path=rel_path,
+                limit=limit,
+                offset=offset,
+            )
+        except AppError as exc:
+            _fail(exc.code, exc.message, exc.details)
+
+    @server.tool(title="Link Local Whitelisted File to Node", annotations=_WRITE_SAFE)
+    def link_local_file(
+        root_id: Annotated[str, Field(min_length=1, description="Whitelisted LibraryRoot ID")],
+        rel_path: Annotated[str, Field(min_length=1, max_length=1024, description="Relative file path")],
+        node_id: Annotated[str, Field(min_length=1, description="Target node ID")],
+        role: Annotated[
+            str,
+            Field(
+                description="Resource role: primary, attachment, cover_landscape, cover_portrait, icon, gallery"
+            ),
+        ] = "primary",
+        rationale: Annotated[str, Field(description="Reason for attaching this file")] = "",
+        direct_write: Annotated[
+            bool,
+            Field(description="Set true only if token has write:direct; active nodes default to Proposal"),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Index and attach a whitelisted local file (direct for inbox drafts, Proposal for formal nodes)."""
+        try:
+            return registry.link_local_file(
+                _resolve_principal(),
+                root_id=root_id,
+                rel_path=rel_path,
+                node_id=node_id,
+                role=role,
+                rationale=rationale,
+                direct_write=direct_write,
+            )
+        except AppError as exc:
+            _fail(exc.code, exc.message, exc.details)
+
+    @server.tool(title="Set Node Visuals (Landscape/Portrait Cover & Icon)", annotations=_WRITE_SAFE)
+    def set_node_visuals(
+        node_id: Annotated[str, Field(min_length=1, description="Target node ID")],
+        cover_resource_id: Annotated[
+            str | None, Field(description="Image resource ID for landscape/default cover")
+        ] = None,
+        clear_cover: Annotated[bool, Field(description="Clear landscape cover pointer")] = False,
+        cover_portrait_resource_id: Annotated[
+            str | None, Field(description="Image resource ID for portrait cover (e.g. 2:3)")
+        ] = None,
+        clear_cover_portrait: Annotated[bool, Field(description="Clear portrait cover pointer")] = False,
+        icon_resource_id: Annotated[
+            str | None, Field(description="Image resource ID for independent top-left square icon")
+        ] = None,
+        clear_icon: Annotated[bool, Field(description="Clear independent icon pointer")] = False,
+        rationale: Annotated[str, Field(description="Reason for updating visuals")] = "",
+        direct_write: Annotated[
+            bool,
+            Field(description="Set true only if token has write:direct; active nodes default to Proposal"),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Set or clear landscape cover, portrait cover, or independent icon on a node."""
+        try:
+            return registry.set_node_visuals(
+                _resolve_principal(),
+                node_id=node_id,
+                cover_resource_id=cover_resource_id,
+                clear_cover=clear_cover,
+                cover_portrait_resource_id=cover_portrait_resource_id,
+                clear_cover_portrait=clear_cover_portrait,
+                icon_resource_id=icon_resource_id,
+                clear_icon=clear_icon,
+                rationale=rationale,
+                direct_write=direct_write,
+            )
+        except AppError as exc:
+            _fail(exc.code, exc.message, exc.details)
+
     return server
