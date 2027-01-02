@@ -498,7 +498,7 @@ sequenceDiagram
 #### 4.5.2 `ui_slot` 双层前端扩展机制
 为兼顾简单扩展的零成本与复杂视图的安全性，前端预留两层 `ui_slot` 渲染模型：
 1. **声明式 JSON Schema 槽位（Phase 1 起支持）**：插件在 `manifest.json` 中提供标准 JSON Schema，前端统一通过 `SchemaFormRenderer` 渲染插件设置页、刮削触发参数面板与轻量属性卡片，无需前端重新编译。
-2. **沙箱 iframe 槽位（Phase 1 预留接口，Phase 3 完整启用）**：面向专用详情卡或文件查看器，加载于 `<iframe sandbox="allow-scripts">` 隔离环境中，仅通过带 Origin 与 Capability 校验的 `window.postMessage` 协议向宿主请求当前节点的只读上下文或发起受控操作，彻底杜绝插件 XSS 窃取用户主站会话 Cookie。
+2. **沙箱 iframe 槽位（Phase 1 预留接口，Phase 4 完整启用）**：面向专用详情卡或文件查看器，加载于 `<iframe sandbox="allow-scripts">` 隔离环境中，仅通过带 Origin 与 Capability 校验的 `window.postMessage` 协议向宿主请求当前节点的只读上下文或发起受控操作，彻底杜绝插件 XSS 窃取用户主站会话 Cookie。
 
 ---
 
@@ -508,10 +508,11 @@ sequenceDiagram
 flowchart LR
     P0["Phase 0: 基建落盘\n仓库更名 / v1归档 / v2骨架与CI"]
     P1["Phase 1: 核心底座与MCP闭环\nFastAPI + SQLite + 双轨存储\n读写MCP + 插件内核 + React/PWA"]
-    P2["Phase 2: AI副驾与自动化升级\nBYOK多模型路由 / 内置副驾\n自动刮削流水线 / Table与Graph视图"]
-    P3["Phase 3: 生态与多端深化\nui_slot沙箱 / 向量检索\nv1导入与MD同步 / 可选Tauri壳"]
+    P2["Phase 2: 视觉体验与AI副驾\n双封面图标 / Steam导入\nBYOK副驾 / Table与Graph视图"]
+    P3["Phase 3: 平台解耦与插件体系\n去图谱 / Steam插件化 / 自定义启动\nAI侦察与Vault入库 / .dpplugin生态"]
+    P4["Phase 4: 生态拓展与多端深化\n多平台插件 / ui_slot沙箱\n向量检索 / MD同步 / 可选Tauri壳"]
 
-    P0 --> P1 --> P2 --> P3
+    P0 --> P1 --> P2 --> P3 --> P4
 ```
 
 ### Phase 0：基建落盘（预备阶段）
@@ -543,7 +544,15 @@ flowchart LR
 - **多视图能力补齐**：上线高密度 **Table（表格视图）**（支持列自定义与行内筛选）及星图演进版 **Graph（关系图谱视图）**。
 - 详细分期目标、数据模型增量与验收标准见 [docs/phase-2-plan.md](phase-2-plan.md)。
 
-### Phase 3：生态拓展与可选桌面壳
+### Phase 3：架构解耦、通用启动总控、AI 侦察入库与完整插件系统
+- **架构减法与平台解耦（Phase 3.0）**：彻底移除前端与后端图谱模式（保留底层 `node_links` 双链模型与详情页双链关系），聚焦画廊与表格双视图；彻底剥离核心层对 Steam 的强绑定，确立标准插件功能分类体系与版本化宿主扩展 SDK，使 Steam 降级为平等内置插件。
+- **通用启动目标与自定义默认启动项（Phase 3.1）**：建立平台无关的启动目标模型，支持节点自由指定默认启动项（本地可执行文件、第三方 Mod 启动器或白名单平台协议 URI），统一驱动画廊与表格一键启动。
+- **AI + MCP 本地侦察、自动视觉绑定与 Vault 托管入库（Phase 3.2）**：新增受控只读文本预览（`read_local_text_preview`）、防 SSRF 远程图片入库（`import_remote_image`）、一步式封面与图标自动绑定及可选 `.exe`/`.ico` 静态图标提取，实现“本地优先、缺失按线索联网寻源、资产落盘本地 Vault”完整闭环。
+- **完整插件包体系与受控 MCP 插件管理（Phase 3.3）**：确立 `.dpplugin`（`.zip`）标准插件包格式，支持插件动态开关、手动导入与安全移除、一键打包导出与骨架生成、纯声明式外观主题（CSS Variables 白名单）以及严格防 RCE 的 MCP 插件辅助工作流。
+- 详细分期方案与验收标准见 [docs/phase-3-plan.md](phase-3-plan.md)。
+
+### Phase 4：生态拓展与可选桌面壳
+- **多平台生态插件扩展**：基于 Phase 3 建成的统一插件契约，渐进扩展 GOG、Epic、itch.io、DLsite、VNDB、Bangumi、TMDB、本地模拟器等外部库与元数据刮削插件。
 - **前端插件沙箱生态**：完善 `ui_slot` 沙箱 iframe 与 `postMessage` 协议，支持社区/个人编写专用详情卡与富媒体查看器。
 - **检索能力增强**：以可选核心模块或插件形式引入语义/向量混合检索（Hybrid Search：FTS5 + Embedding）。
 - **互操作与迁移插件**：实现双向 Markdown 导出/同步插件，以及按需补齐 v1 HamsterBox `library.db` 数据导入插件。
@@ -581,4 +590,4 @@ Phase 1 完成时，必须逐项通过以下可验证的工程验收标准：
 | **SQLite 并发写入锁竞争** | 后台目录扫描、自动流水线与 Web/MCP 并发写入触发 `database is locked` | 开启 `WAL` 模式与合理 `busy_timeout`；所有写操作收敛至短事务并尽量将磁盘 I/O、哈希计算与外部网络调用移出数据库事务块。 |
 | **宿主机文件系统越权访问** | 恶意路径参数或符号链接导致读取 `Library Roots` 之外的隐私文件 | 统一经基础设施层安全路径解析器校验 `resolve().is_relative_to(root)`；对外接口不暴露真实绝对路径。 |
 | **AI 误改导致知识库污染** | 外部 Agent 批量修改产生幻觉标签、错误双链或覆盖手写长评 | 默认强制走 `inbox` + `Proposal` 审批隔离；即使启用 `write:direct`，也全量落盘 `AuditLog` 前后快照支持一键回滚。 |
-| **插件复杂度前置拖慢交付** | 过早实现复杂沙箱与大量平台刮削器导致 Phase 1 长期无法闭环 | 严格遵循“内核契约先行、参考插件极薄验证”原则，将 `ui_slot` 沙箱与批量外部刮削器明确排期至 Phase 2/3。 |
+| **插件复杂度前置拖慢交付** | 过早实现复杂沙箱与大量平台刮削器导致核心阶段长期无法闭环 | 严格遵循“内核契约先行、参考插件极薄验证”原则，在 Phase 3 建成声明式与受控插件体系，将 `ui_slot` 沙箱与批量外部平台生态插件明确排期至 Phase 4。 |
