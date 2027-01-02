@@ -19,7 +19,11 @@ from deerport.services.storage_service import StorageService
 
 
 class PluginContext:
-    """Permission-scoped capability facade injected into each plugin."""
+    """Permission-scoped Host SDK facade injected into user-trusted python_inproc plugins.
+
+    Note: `permissions` enforces Host SDK call authorization and declares the plugin's
+    capability contract; it is not an OS/interpreter sandbox for untrusted arbitrary Python code.
+    """
 
     def __init__(
         self,
@@ -184,7 +188,14 @@ class PluginContext:
             return self._node_service.get_node_detail(session, draft["id"]), resource
 
     def link_local_file(
-        self, *, root_id: str, rel_path: str, node_id: str | None = None, role: str = "primary"
+        self,
+        *,
+        root_id: str,
+        rel_path: str,
+        node_id: str | None = None,
+        role: str = "primary",
+        auto_bind_visual: bool = True,
+        overwrite_visual: bool = False,
     ) -> dict[str, Any]:
         self._require("fs:read_library_roots")
         with self._db.session() as session:
@@ -192,7 +203,13 @@ class PluginContext:
                 self._require("proposals:create")
                 self._assert_own_inbox_draft(session, node_id)
             return self._storage_service.link_local_file(
-                session, root_id=root_id, rel_path=rel_path, node_id=node_id, role=role
+                session,
+                root_id=root_id,
+                rel_path=rel_path,
+                node_id=node_id,
+                role=role,
+                auto_bind_visual=auto_bind_visual,
+                overwrite_visual=overwrite_visual,
             )
 
     def update_resource_metadata(
@@ -289,6 +306,8 @@ class PluginContext:
         rel_path: str,
         node_id: str | None = None,
         role: str = "attachment",
+        auto_bind_visual: bool = True,
+        overwrite_visual: bool = False,
     ) -> dict[str, Any]:
         """Copy a whitelisted local file into managed Vault with SHA-256 dedup (no auto inbox draft)."""
         self._require("fs:read_library_roots")
@@ -307,10 +326,55 @@ class PluginContext:
                     filename=abs_file.name,
                     node_id=node_id,
                     role=role,
+                    auto_bind_visual=auto_bind_visual,
+                    overwrite_visual=overwrite_visual,
                     auto_stage_inbox=False,
                     actor_type="plugin",
                     actor_id=self.plugin_id,
                 )
+
+    def search_nodes(
+        self,
+        *,
+        q: str | None = None,
+        type_key: str | None = None,
+        lifecycle_state: str = "active",
+        tag: str | None = None,
+        page: int = 1,
+        page_size: int = 30,
+    ) -> dict[str, Any]:
+        """Search nodes through the versioned Host SDK (requires `nodes:read`)."""
+        self._require("nodes:read")
+        with self._db.session() as session:
+            return self._node_service.list_nodes(
+                session,
+                q=q,
+                type_key=type_key,
+                lifecycle_state=lifecycle_state,
+                tag=tag,
+                page=page,
+                page_size=min(max(page_size, 1), 100),
+            )
+
+    def submit_proposal(
+        self,
+        *,
+        action_type: str,
+        target_node_id: str | None,
+        payload: dict[str, Any],
+        rationale: str = "",
+    ) -> dict[str, Any]:
+        """Submit a structured Proposal for owner review (requires `proposals:create`)."""
+        self._require("proposals:create")
+        with self._db.session() as session:
+            return self._proposal_service.create_proposal(
+                session,
+                action_type=action_type,
+                target_node_id=target_node_id,
+                payload=payload,
+                source_actor=f"plugin:{self.plugin_id}",
+                rationale=rationale,
+            )
 
     def propose_node_update(
         self,

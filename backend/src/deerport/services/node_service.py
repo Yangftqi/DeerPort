@@ -5,20 +5,24 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from sqlalchemy import and_, case, delete, func, or_, select, text
+from sqlalchemy import and_, delete, func, or_, select, text
 from sqlalchemy.orm import Session
 
-from deerport.domain.errors import ConflictError, NotFoundError, ValidationError
+from deerport.domain.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from deerport.domain.schema_validator import (
     validate_fields_schema_definition,
     validate_properties_against_schema,
 )
 from deerport.domain.wikilink import extract_wikilinks
 from deerport.infra.db import delete_node_fts, sync_node_fts
+from deerport.infra.filesystem import resolve_safe_path_under_root
 from deerport.infra.models import (
     AuditLog,
+    LibraryRoot,
     Node,
+    NodeLaunchTarget,
     NodeLink,
     NodeResource,
     NodeTag,
@@ -28,8 +32,10 @@ from deerport.infra.models import (
     TagCategory,
     utc_now,
 )
+from deerport.plugins.manifest import validate_uri_syntax
 
 VALID_LIFECYCLE_STATES = {"inbox", "active", "archived"}
+VALID_LAUNCH_TARGET_TYPES = {"linked_executable", "external_uri"}
 VALID_SORT_KEYS = {"updated_desc", "created_desc", "title_asc", "rating_desc"}
 _EXECUTABLE_SUFFIXES = frozenset(
     {
@@ -119,7 +125,10 @@ def normalize_tag_entries(
 
 
 class NodeService:
-    """Manages Nodes, dynamic Schemas, Bidirectional Links, Tags & Per-Tag Ratings, and FTS5 search."""
+    """Manages Nodes, dynamic Schemas, Launch Targets, Bidirectional Links, Tags & Ratings, and FTS5 search."""
+
+    def __init__(self, plugin_kernel: Any = None) -> None:
+        self.plugin_kernel = plugin_kernel
 
     # --- NodeTypeSchema ---
 
@@ -447,6 +456,7 @@ class NodeService:
             "cover_resource_id": node.cover_resource_id,
             "cover_portrait_resource_id": node.cover_portrait_resource_id,
             "icon_resource_id": node.icon_resource_id,
+            "default_launch_target_id": node.default_launch_target_id,
             "tag_names": sorted(t.name for _nt, t, _cat in rows),
             "tag_ratings": [
                 {"name": t.name, "rating": nt.rating, "category_id": t.category_id}
@@ -570,6 +580,8 @@ class NodeService:
         clear_cover_portrait: bool = False,
         icon_resource_id: str | None = None,
         clear_icon: bool = False,
+        default_launch_target_id: str | None = None,
+        clear_default_launch_target: bool = False,
         tags: list[str] | None = None,
         add_tags: list[str] | None = None,
         tag_ratings: list[dict[str, Any]] | None = None,
@@ -629,6 +641,15 @@ class NodeService:
             self._ensure_visual_resource_attached(
                 session, node.id, icon_resource_id, role="icon"
             )
+        if clear_default_launch_target:
+            node.default_launch_target_id = None
+        elif default_launch_target_id is not None:
+            lt = session.get(NodeLaunchTarget, default_launch_target_id)
+            if lt is None or lt.node_id != node.id:
+                raise NotFoundError(
+                    f"Launch target '{default_launch_target_id}' not found on node '{node.id}'"
+                )
+            node.default_launch_target_id = lt.id
 
         if properties is not None:
             if merge_properties:
@@ -1107,6 +1128,8 @@ class NodeService:
             "cover_resource_id": node.cover_resource_id,
             "cover_portrait_resource_id": node.cover_portrait_resource_id,
             "icon_resource_id": node.icon_resource_id,
+            "default_launch_target_id": node.default_launch_target_id,
+            "default_launch_target": self._resolve_effective_default_launch_target(session, node),
             "tags": serialized_tags,
             "average_tag_rating": avg_rating,
             "rated_tag_count": len(rated_values),
@@ -1115,6 +1138,437 @@ class NodeService:
             "created_at_utc": _serialize_dt(node.created_at_utc),
             "updated_at_utc": _serialize_dt(node.updated_at_utc),
         }
+
+    def _is_resource_executable(self, res: Resource) -> bool:
+        return (
+            Path(res.display_name).suffix.lower() in _EXECUTABLE_SUFFIXES
+            or Path(res.normalized_rel_path).suffix.lower() in _EXECUTABLE_SUFFIXES
+        )
+
+    def _validate_external_uri_for_target(
+        self,
+        uri: str,
+        *,
+        platform_key: str | None = None,
+        provider_plugin_id: str | None = None,
+    ) -> tuple[str, str | None, str | None]:
+        """Validate URI and resolve traceable (cleaned_uri, platform_key, provider_plugin_id)."""
+        cleaned = uri.strip()
+        ok_syntax, syntax_err, scheme = validate_uri_syntax(cleaned)
+        if not ok_syntax:
+            raise ValidationError(syntax_err or "Invalid URI syntax", code="INVALID_URI")
+
+        if scheme in ("http", "https"):
+            if provider_plugin_id is not None:
+                if self.plugin_kernel is None:
+                    raise ValidationError(
+                        "Provider-bound URI requires an active plugin registry",
+                        code="PROTOCOL_NOT_AUTHORIZED",
+                    )
+                ok, err = self.plugin_kernel.validate_protocol_uri(
+                    cleaned,
+                    platform_key=platform_key,
+                    provider_plugin_id=provider_plugin_id,
+                )
+                if not ok:
+                    raise ValidationError(
+                        err or "Provider plugin is unavailable", code="PROTOCOL_NOT_AUTHORIZED"
+                    )
+                return cleaned, platform_key, provider_plugin_id
+            # Independent web URL: normalize provider fields to None
+            return cleaned, None, None
+
+        if self.plugin_kernel is None:
+            raise ValidationError(
+                f"Protocol scheme '{scheme}' requires an active platform plugin",
+                code="PROTOCOL_NOT_AUTHORIZED",
+            )
+        ok, err = self.plugin_kernel.validate_protocol_uri(
+            cleaned,
+            platform_key=platform_key,
+            provider_plugin_id=provider_plugin_id,
+        )
+        if not ok:
+            raise ValidationError(err or "Unauthorized URI scheme", code="PROTOCOL_NOT_AUTHORIZED")
+
+        # Resolve concrete provider_plugin_id and platform_key for live availability tracking
+        resolved_platform = platform_key
+        resolved_provider = provider_plugin_id
+        for item in self.plugin_kernel.list_platforms():
+            if provider_plugin_id and item["provider_plugin_id"] != provider_plugin_id:
+                continue
+            if platform_key and item["platform_key"].lower() != platform_key.strip().lower():
+                continue
+            if scheme in [s.lower() for s in item.get("allowed_schemes", [])]:
+                resolved_platform = item["platform_key"]
+                resolved_provider = item["provider_plugin_id"]
+                break
+        return cleaned, resolved_platform, resolved_provider
+
+    def _serialize_launch_target(
+        self, session: Session, target: NodeLaunchTarget, *, is_default: bool
+    ) -> dict[str, Any]:
+        available = True
+        unavailable_reason: str | None = None
+        display_name: str | None = None
+        normalized_rel_path: str | None = None
+        root_name: str | None = None
+
+        if target.target_type == "linked_executable":
+            res = session.get(Resource, target.resource_id) if target.resource_id else None
+            nr = (
+                session.get(NodeResource, (target.node_id, target.resource_id))
+                if target.resource_id
+                else None
+            )
+            if res is None or nr is None:
+                available = False
+                unavailable_reason = "关联的可执行文件已解绑或不存在"
+            elif res.storage_mode != "linked":
+                available = False
+                unavailable_reason = "托管目录中的可执行文件禁止直接运行"
+            elif not self._is_resource_executable(res):
+                available = False
+                unavailable_reason = "关联资源不再是可执行文件"
+            else:
+                display_name = res.display_name
+                normalized_rel_path = res.normalized_rel_path
+                root = session.get(LibraryRoot, res.root_id) if res.root_id else None
+                root_name = root.name if root else None
+                if root is None or not root.enabled or not Path(root.abs_path).exists():
+                    available = False
+                    unavailable_reason = "所属本地媒体库根目录离线或已禁用"
+                elif res.availability != "available":
+                    available = False
+                    unavailable_reason = "本地可执行文件当前不可用"
+                else:
+                    try:
+                        abs_file, _ = resolve_safe_path_under_root(
+                            Path(root.abs_path), res.normalized_rel_path
+                        )
+                        if not abs_file.is_file():
+                            available = False
+                            unavailable_reason = "本地可执行文件在磁盘上不存在或已被移动"
+                    except Exception:
+                        available = False
+                        unavailable_reason = "本地可执行文件路径校验失败"
+        elif target.target_type == "external_uri":
+            uri = (target.uri or "").strip()
+            if self.plugin_kernel is not None:
+                ok, reason = self.plugin_kernel.validate_protocol_uri(
+                    uri,
+                    platform_key=target.platform_key,
+                    provider_plugin_id=target.provider_plugin_id,
+                )
+                if not ok:
+                    available = False
+                    unavailable_reason = (
+                        f"提供方平台插件已停用或链接不可用（{reason or 'protocol revoked'}）"
+                    )
+            else:
+                ok_syntax, reason, scheme = validate_uri_syntax(uri)
+                if not ok_syntax or scheme not in ("http", "https") or target.provider_plugin_id:
+                    available = False
+                    unavailable_reason = reason or "平台插件注册表不可用或链接格式无效"
+        else:
+            available = False
+            unavailable_reason = f"未知启动目标类型 '{target.target_type}'"
+
+        return {
+            "id": target.id,
+            "node_id": target.node_id,
+            "target_type": target.target_type,
+            "label": target.label,
+            "resource_id": target.resource_id,
+            "display_name": display_name,
+            "normalized_rel_path": normalized_rel_path,
+            "root_name": root_name,
+            "uri": target.uri,
+            "platform_key": target.platform_key,
+            "provider_plugin_id": target.provider_plugin_id,
+            "sort_order": target.sort_order,
+            "is_default": is_default,
+            "is_fallback": False,
+            "available": available,
+            "unavailable_reason": unavailable_reason,
+            "created_at_utc": _serialize_dt(target.created_at_utc),
+            "updated_at_utc": _serialize_dt(target.updated_at_utc),
+        }
+
+    def _resolve_effective_default_launch_target(
+        self, session: Session, node: Node
+    ) -> dict[str, Any] | None:
+        # 1. Explicit default launch target always wins (never silently fallback if disabled)
+        if node.default_launch_target_id:
+            target = session.get(NodeLaunchTarget, node.default_launch_target_id)
+            if target is not None and target.node_id == node.id:
+                return self._serialize_launch_target(session, target, is_default=True)
+
+        # 2. Deterministic fallback from active platform plugin when no explicit default is set
+        if self.plugin_kernel is not None:
+            ext = (node.properties_json or {}).get("external_ref")
+            if isinstance(ext, dict):
+                platform = str(ext.get("platform", "")).strip()
+                ext_id = str(ext.get("id", "")).strip()
+                if platform and ext_id:
+                    resolved = self.plugin_kernel.resolve_platform_launch(platform, ext_id)
+                    if resolved and resolved.get("launch_uri"):
+                        return {
+                            "id": None,
+                            "node_id": node.id,
+                            "target_type": "external_uri",
+                            "label": resolved["launch_label"],
+                            "resource_id": None,
+                            "display_name": resolved["display_name"],
+                            "normalized_rel_path": None,
+                            "root_name": None,
+                            "uri": resolved["launch_uri"],
+                            "platform_key": resolved["platform_key"],
+                            "provider_plugin_id": resolved["provider_plugin_id"],
+                            "sort_order": 0,
+                            "is_default": True,
+                            "is_fallback": True,
+                            "available": True,
+                            "unavailable_reason": None,
+                            "created_at_utc": None,
+                            "updated_at_utc": None,
+                        }
+        return None
+
+    def list_launch_targets(self, session: Session, node_id: str) -> dict[str, Any]:
+        node = session.get(Node, node_id)
+        if node is None:
+            raise NotFoundError(f"Node '{node_id}' not found")
+        rows = session.scalars(
+            select(NodeLaunchTarget)
+            .where(NodeLaunchTarget.node_id == node.id)
+            .order_by(NodeLaunchTarget.sort_order.asc(), NodeLaunchTarget.created_at_utc.asc())
+        ).all()
+        items = [
+            self._serialize_launch_target(
+                session, r, is_default=(r.id == node.default_launch_target_id)
+            )
+            for r in rows
+        ]
+        return {
+            "items": items,
+            "default_launch_target_id": node.default_launch_target_id,
+            "effective_default": self._resolve_effective_default_launch_target(session, node),
+        }
+
+    def create_launch_target(
+        self,
+        session: Session,
+        node_id: str,
+        *,
+        target_type: str,
+        label: str,
+        resource_id: str | None = None,
+        uri: str | None = None,
+        platform_key: str | None = None,
+        provider_plugin_id: str | None = None,
+        sort_order: int = 0,
+        set_as_default: bool = False,
+        actor_type: str = "user",
+        actor_id: str = "owner",
+    ) -> dict[str, Any]:
+        node = session.get(Node, node_id)
+        if node is None:
+            raise NotFoundError(f"Node '{node_id}' not found")
+        if target_type not in VALID_LAUNCH_TARGET_TYPES:
+            raise ValidationError(
+                f"Invalid target_type '{target_type}'",
+                details={"allowed": sorted(VALID_LAUNCH_TARGET_TYPES)},
+            )
+        cleaned_label = label.strip()
+        if not cleaned_label:
+            raise ValidationError("Launch target label must not be empty")
+
+        cleaned_uri: str | None = None
+        resolved_platform: str | None = platform_key
+        resolved_provider: str | None = provider_plugin_id
+        resolved_resource_id: str | None = None
+
+        if target_type == "linked_executable":
+            if not resource_id or uri:
+                raise ValidationError(
+                    "linked_executable requires resource_id and must not specify uri"
+                )
+            res = session.get(Resource, resource_id)
+            if res is None:
+                raise NotFoundError(f"Resource '{resource_id}' not found")
+            if session.get(NodeResource, (node.id, res.id)) is None:
+                raise ValidationError(
+                    "Resource must be attached to this node before adding as launch target",
+                    code="RESOURCE_NOT_ATTACHED",
+                )
+            if res.storage_mode != "linked":
+                raise ForbiddenError(
+                    "Managed vault executables cannot be configured as launch targets",
+                    code="EXECUTABLE_MANAGED_OPEN_FORBIDDEN",
+                )
+            if not self._is_resource_executable(res):
+                raise ValidationError(
+                    f"Resource '{res.display_name}' is not a supported executable",
+                    code="NOT_EXECUTABLE_RESOURCE",
+                )
+            resolved_resource_id = res.id
+            resolved_platform = None
+            resolved_provider = None
+        else:
+            if not uri or resource_id:
+                raise ValidationError("external_uri requires uri and must not specify resource_id")
+            cleaned_uri, resolved_platform, resolved_provider = (
+                self._validate_external_uri_for_target(
+                    uri,
+                    platform_key=platform_key,
+                    provider_plugin_id=provider_plugin_id,
+                )
+            )
+
+        before = self.node_snapshot(session, node)
+        target = NodeLaunchTarget(
+            node_id=node.id,
+            target_type=target_type,
+            label=cleaned_label,
+            resource_id=resolved_resource_id,
+            uri=cleaned_uri,
+            platform_key=resolved_platform,
+            provider_plugin_id=resolved_provider,
+            sort_order=sort_order,
+        )
+        session.add(target)
+        session.flush()
+        if set_as_default:
+            node.default_launch_target_id = target.id
+            node.updated_at_utc = utc_now()
+            session.flush()
+
+        session.add(
+            AuditLog(
+                actor_type=actor_type,
+                actor_id=actor_id,
+                action="node.launch_target.create",
+                entity_type="node",
+                entity_id=node.id,
+                before_snapshot_json=before,
+                after_snapshot_json=self.node_snapshot(session, node),
+            )
+        )
+        session.commit()
+        session.refresh(target)
+        return self._serialize_launch_target(
+            session, target, is_default=(node.default_launch_target_id == target.id)
+        )
+
+    def update_launch_target(
+        self,
+        session: Session,
+        node_id: str,
+        target_id: str,
+        *,
+        label: str | None = None,
+        uri: str | None = None,
+        sort_order: int | None = None,
+        actor_type: str = "user",
+        actor_id: str = "owner",
+    ) -> dict[str, Any]:
+        node = session.get(Node, node_id)
+        if node is None:
+            raise NotFoundError(f"Node '{node_id}' not found")
+        target = session.get(NodeLaunchTarget, target_id)
+        if target is None or target.node_id != node.id:
+            raise NotFoundError(f"Launch target '{target_id}' not found on node '{node.id}'")
+        before = self.node_snapshot(session, node)
+        if label is not None:
+            cleaned = label.strip()
+            if not cleaned:
+                raise ValidationError("Launch target label must not be empty")
+            target.label = cleaned
+        if uri is not None:
+            if target.target_type != "external_uri":
+                raise ValidationError("Cannot set uri on a linked_executable target")
+            cleaned_new = uri.strip()
+            try:
+                old_scheme = (urlsplit((target.uri or "").strip()).scheme or "").lower()
+            except ValueError:
+                old_scheme = ""
+            try:
+                new_scheme = (urlsplit(cleaned_new).scheme or "").lower()
+            except ValueError:
+                new_scheme = ""
+            # Only drop old protocol provider binding when transitioning from a non-http(s) scheme to http(s);
+            # preserve & revalidate existing provider binding when updating a provider-bound http(s) target.
+            if old_scheme not in ("http", "https") and new_scheme in ("http", "https"):
+                next_platform = None
+                next_provider = None
+            else:
+                next_platform = target.platform_key
+                next_provider = target.provider_plugin_id
+            cleaned_uri, resolved_platform, resolved_provider = (
+                self._validate_external_uri_for_target(
+                    cleaned_new,
+                    platform_key=next_platform,
+                    provider_plugin_id=next_provider,
+                )
+            )
+            target.uri = cleaned_uri
+            target.platform_key = resolved_platform
+            target.provider_plugin_id = resolved_provider
+        if sort_order is not None:
+            target.sort_order = sort_order
+        target.updated_at_utc = utc_now()
+        session.flush()
+        session.add(
+            AuditLog(
+                actor_type=actor_type,
+                actor_id=actor_id,
+                action="node.launch_target.update",
+                entity_type="node",
+                entity_id=node.id,
+                before_snapshot_json=before,
+                after_snapshot_json=self.node_snapshot(session, node),
+            )
+        )
+        session.commit()
+        session.refresh(target)
+        return self._serialize_launch_target(
+            session, target, is_default=(node.default_launch_target_id == target.id)
+        )
+
+    def delete_launch_target(
+        self,
+        session: Session,
+        node_id: str,
+        target_id: str,
+        *,
+        actor_type: str = "user",
+        actor_id: str = "owner",
+    ) -> None:
+        node = session.get(Node, node_id)
+        if node is None:
+            raise NotFoundError(f"Node '{node_id}' not found")
+        target = session.get(NodeLaunchTarget, target_id)
+        if target is None or target.node_id != node.id:
+            raise NotFoundError(f"Launch target '{target_id}' not found on node '{node.id}'")
+        before = self.node_snapshot(session, node)
+        if node.default_launch_target_id == target.id:
+            node.default_launch_target_id = None
+            node.updated_at_utc = utc_now()
+        session.delete(target)
+        session.flush()
+        session.add(
+            AuditLog(
+                actor_type=actor_type,
+                actor_id=actor_id,
+                action="node.launch_target.delete",
+                entity_type="node",
+                entity_id=node.id,
+                before_snapshot_json=before,
+                after_snapshot_json=self.node_snapshot(session, node),
+            )
+        )
+        session.commit()
 
     def get_node_detail(self, session: Session, node_id: str) -> dict[str, Any]:
         node = session.get(Node, node_id)
@@ -1164,184 +1618,5 @@ class NodeService:
         summary["outgoing_links"] = [self.serialize_link(session, link) for link in outgoing]
         summary["incoming_links"] = [self.serialize_link(session, link) for link in incoming]
         summary["resources"] = resources
+        summary["launch_targets"] = self.list_launch_targets(session, node.id)["items"]
         return summary
-
-    def get_graph(
-        self,
-        session: Session,
-        *,
-        q: str | None = None,
-        type_key: str | None = None,
-        lifecycle_state: str | None = "active",
-        tag: str | None = None,
-        rating_min: int | None = None,
-        rating_max: int | None = None,
-        center_node_id: str | None = None,
-        depth: int = 1,
-        max_nodes: int = 200,
-    ) -> dict[str, Any]:
-        """Build a bounded relationship graph sharing node search/tag/rating filters and local BFS focus."""
-        validate_tag_rating(rating_min)
-        validate_tag_rating(rating_max)
-        if rating_min is not None and rating_max is not None and rating_min > rating_max:
-            raise ValidationError(
-                "rating_min cannot be greater than rating_max",
-                code="RATING_RANGE_INVALID",
-            )
-
-        capped_max = min(max(int(max_nodes), 1), 500)
-        capped_depth = min(max(int(depth), 1), 2)
-
-        filters = []
-        if lifecycle_state and lifecycle_state != "all":
-            filters.append(Node.lifecycle_state == lifecycle_state)
-        if type_key:
-            filters.append(Node.type_key == type_key)
-
-        if tag or rating_min is not None or rating_max is not None:
-            nt_filters = []
-            if tag:
-                nt_filters.append(
-                    or_(Tag.id == tag, Tag.name == tag, Tag.slug == tag.lower())
-                )
-            if rating_min is not None:
-                nt_filters.append(NodeTag.rating.is_not(None))
-                nt_filters.append(NodeTag.rating >= rating_min)
-            if rating_max is not None:
-                nt_filters.append(NodeTag.rating.is_not(None))
-                nt_filters.append(NodeTag.rating <= rating_max)
-            tag_sub = (
-                select(NodeTag.node_id)
-                .join(Tag, Tag.id == NodeTag.tag_id)
-                .where(*nt_filters)
-            )
-            filters.append(Node.id.in_(tag_sub))
-
-        if q and q.strip():
-            matched_ids = self._search_fts_ids(session, q.strip())
-            if not matched_ids:
-                if center_node_id and session.get(Node, center_node_id) is None:
-                    raise NotFoundError(f"Center node '{center_node_id}' not found")
-                return {
-                    "nodes": [],
-                    "edges": [],
-                    "truncated": False,
-                    "total_matched": 0,
-                    "center_node_id": center_node_id,
-                    "depth": capped_depth,
-                }
-            filters.append(Node.id.in_(matched_ids))
-
-        if center_node_id:
-            center = session.get(Node, center_node_id)
-            if center is None:
-                raise NotFoundError(f"Center node '{center_node_id}' not found")
-            hop_distance: dict[str, int] = {center.id: 0}
-            frontier: set[str] = {center.id}
-            for current_hop in range(1, capped_depth + 1):
-                if not frontier:
-                    break
-                hop_links = session.scalars(
-                    select(NodeLink).where(
-                        or_(
-                            NodeLink.source_node_id.in_(frontier),
-                            NodeLink.target_node_id.in_(frontier),
-                        )
-                    )
-                ).all()
-                next_frontier: set[str] = set()
-                for lk in hop_links:
-                    if lk.source_node_id not in hop_distance:
-                        hop_distance[lk.source_node_id] = current_hop
-                        next_frontier.add(lk.source_node_id)
-                    if lk.target_node_id not in hop_distance:
-                        hop_distance[lk.target_node_id] = current_hop
-                        next_frontier.add(lk.target_node_id)
-                frontier = next_frontier
-
-            # Apply filters to neighbors while keeping center node anchored, ordered by shortest hop distance
-            allowed_neighbors = set(
-                session.scalars(
-                    select(Node.id).where(Node.id.in_(set(hop_distance)), *filters)
-                ).all()
-            )
-            allowed_ids = allowed_neighbors | {center.id}
-            hop_order = case(
-                {nid: hop_distance[nid] for nid in allowed_ids},
-                value=Node.id,
-                else_=capped_depth + 1,
-            )
-            stmt = (
-                select(Node)
-                .where(Node.id.in_(allowed_ids))
-                .order_by(hop_order.asc(), Node.updated_at_utc.desc())
-            )
-            total_matched = len(allowed_ids)
-        else:
-            count_stmt = select(func.count()).select_from(Node)
-            stmt = select(Node).order_by(Node.updated_at_utc.desc())
-            if filters:
-                count_stmt = count_stmt.where(*filters)
-                stmt = stmt.where(*filters)
-            total_matched = int(session.scalar(count_stmt) or 0)
-
-        node_rows = session.scalars(stmt.limit(capped_max)).all()
-        node_ids = {n.id for n in node_rows}
-
-        # Fetch average ratings in one grouped query
-        avg_ratings: dict[str, float] = {}
-        if node_ids:
-            for nid, avg_val in session.execute(
-                select(NodeTag.node_id, func.avg(NodeTag.rating))
-                .where(NodeTag.node_id.in_(node_ids), NodeTag.rating.is_not(None))
-                .group_by(NodeTag.node_id)
-            ).all():
-                if avg_val is not None:
-                    avg_ratings[nid] = round(float(avg_val), 2)
-
-        edge_rows = (
-            session.scalars(
-                select(NodeLink).where(
-                    NodeLink.source_node_id.in_(node_ids),
-                    NodeLink.target_node_id.in_(node_ids),
-                )
-            ).all()
-            if node_ids
-            else []
-        )
-        degrees: dict[str, int] = {nid: 0 for nid in node_ids}
-        edges = []
-        for lk in edge_rows:
-            degrees[lk.source_node_id] = degrees.get(lk.source_node_id, 0) + 1
-            degrees[lk.target_node_id] = degrees.get(lk.target_node_id, 0) + 1
-            edges.append(
-                {
-                    "id": lk.id,
-                    "source": lk.source_node_id,
-                    "target": lk.target_node_id,
-                    "relation_type": lk.relation_type,
-                    "origin": lk.origin,
-                }
-            )
-
-        nodes = [
-            {
-                "id": n.id,
-                "title": n.title,
-                "type_key": n.type_key,
-                "lifecycle_state": n.lifecycle_state,
-                "icon_resource_id": n.icon_resource_id,
-                "cover_resource_id": n.cover_resource_id,
-                "average_tag_rating": avg_ratings.get(n.id),
-                "degree": degrees.get(n.id, 0),
-            }
-            for n in node_rows
-        ]
-        return {
-            "nodes": nodes,
-            "edges": edges,
-            "truncated": total_matched > len(nodes),
-            "total_matched": total_matched,
-            "center_node_id": center_node_id,
-            "depth": capped_depth,
-        }

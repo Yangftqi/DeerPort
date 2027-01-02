@@ -61,6 +61,8 @@ class UpdateNodeBody(BaseModel):
     clear_cover_portrait: bool = False
     icon_resource_id: str | None = None
     clear_icon: bool = False
+    default_launch_target_id: str | None = None
+    clear_default_launch_target: bool = False
     tags: list[str] | None = None
     add_tags: list[str] | None = None
     tag_ratings: list[TagRatingInput] | None = None
@@ -74,6 +76,23 @@ class SetNodeVisualsBody(BaseModel):
     clear_cover_portrait: bool = False
     icon_resource_id: str | None = None
     clear_icon: bool = False
+
+
+class CreateLaunchTargetBody(BaseModel):
+    target_type: str
+    label: str = Field(min_length=1, max_length=120)
+    resource_id: str | None = None
+    uri: str | None = Field(default=None, max_length=1024)
+    platform_key: str | None = Field(default=None, max_length=64)
+    provider_plugin_id: str | None = Field(default=None, max_length=128)
+    sort_order: int = 0
+    set_as_default: bool = False
+
+
+class UpdateLaunchTargetBody(BaseModel):
+    label: str | None = Field(default=None, min_length=1, max_length=120)
+    uri: str | None = Field(default=None, max_length=1024)
+    sort_order: int | None = None
 
 
 class CreateLinkBody(BaseModel):
@@ -222,35 +241,6 @@ def list_nodes(
     )
 
 
-@router.get("/graph")
-def get_graph(
-    q: str | None = None,
-    type_key: str | None = None,
-    lifecycle_state: str = "active",
-    tag: str | None = None,
-    rating_min: int | None = Query(default=None, ge=1, le=10),
-    rating_max: int | None = Query(default=None, ge=1, le=10),
-    center_node_id: str | None = None,
-    depth: int = Query(default=1, ge=1, le=2),
-    max_nodes: int = Query(default=200, ge=1, le=500),
-    _principal: Principal = Depends(require_scope("read:nodes")),
-    container: AppContainer = Depends(get_container),
-    session: Session = Depends(get_db_session),
-) -> dict:
-    return container.node_service.get_graph(
-        session,
-        q=q,
-        type_key=type_key,
-        lifecycle_state=lifecycle_state,
-        tag=tag,
-        rating_min=rating_min,
-        rating_max=rating_max,
-        center_node_id=center_node_id,
-        depth=depth,
-        max_nodes=max_nodes,
-    )
-
-
 @router.post("/nodes", status_code=201)
 async def create_node(
     body: CreateNodeBody,
@@ -314,6 +304,8 @@ async def update_node(
         clear_cover_portrait=body.clear_cover_portrait,
         icon_resource_id=body.icon_resource_id,
         clear_icon=body.clear_icon,
+        default_launch_target_id=body.default_launch_target_id,
+        clear_default_launch_target=body.clear_default_launch_target,
         tags=body.tags,
         add_tags=body.add_tags,
         tag_ratings=(
@@ -349,6 +341,78 @@ async def set_node_visuals(
     )
     await container.event_bus.publish_and_wait("node.updated", {"node_id": updated["id"]})
     return updated
+
+
+@router.get("/nodes/{node_id}/launch-targets")
+def list_launch_targets(
+    node_id: str,
+    _principal: Principal = Depends(require_scope("read:nodes")),
+    container: AppContainer = Depends(get_container),
+    session: Session = Depends(get_db_session),
+) -> dict:
+    return container.node_service.list_launch_targets(session, node_id)
+
+
+@router.post("/nodes/{node_id}/launch-targets", status_code=201)
+def create_launch_target(
+    node_id: str,
+    body: CreateLaunchTargetBody,
+    principal: Principal = Depends(require_scope("write:direct")),
+    container: AppContainer = Depends(get_container),
+    session: Session = Depends(get_db_session),
+) -> dict:
+    return container.node_service.create_launch_target(
+        session,
+        node_id,
+        target_type=body.target_type,
+        label=body.label,
+        resource_id=body.resource_id,
+        uri=body.uri,
+        platform_key=body.platform_key,
+        provider_plugin_id=body.provider_plugin_id,
+        sort_order=body.sort_order,
+        set_as_default=body.set_as_default,
+        actor_type=principal.actor_type,
+        actor_id=principal.actor_id,
+    )
+
+
+@router.patch("/nodes/{node_id}/launch-targets/{target_id}")
+def update_launch_target(
+    node_id: str,
+    target_id: str,
+    body: UpdateLaunchTargetBody,
+    principal: Principal = Depends(require_scope("write:direct")),
+    container: AppContainer = Depends(get_container),
+    session: Session = Depends(get_db_session),
+) -> dict:
+    return container.node_service.update_launch_target(
+        session,
+        node_id,
+        target_id,
+        label=body.label,
+        uri=body.uri,
+        sort_order=body.sort_order,
+        actor_type=principal.actor_type,
+        actor_id=principal.actor_id,
+    )
+
+
+@router.delete("/nodes/{node_id}/launch-targets/{target_id}", status_code=204)
+def delete_launch_target(
+    node_id: str,
+    target_id: str,
+    principal: Principal = Depends(require_scope("write:direct")),
+    container: AppContainer = Depends(get_container),
+    session: Session = Depends(get_db_session),
+) -> None:
+    container.node_service.delete_launch_target(
+        session,
+        node_id,
+        target_id,
+        actor_type=principal.actor_type,
+        actor_id=principal.actor_id,
+    )
 
 
 @router.put("/nodes/{node_id}/tags")

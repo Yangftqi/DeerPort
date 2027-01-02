@@ -37,6 +37,8 @@ class LinkLocalFileBody(BaseModel):
     rel_path: str
     node_id: str | None = None
     role: str = "primary"
+    auto_bind_visual: bool = True
+    overwrite_visual: bool = False
 
 
 class AttachResourceBody(BaseModel):
@@ -52,6 +54,12 @@ class DeleteResourceBody(BaseModel):
 
 class HostOpenBody(BaseModel):
     reveal_in_folder: bool = False
+
+
+class ExtractIconBody(BaseModel):
+    node_id: str | None = None
+    auto_bind_visual: bool = True
+    overwrite_visual: bool = False
 
 
 # --- Library Roots ---
@@ -129,13 +137,18 @@ async def link_local_file(
         rel_path=body.rel_path,
         node_id=body.node_id,
         role=body.role,
+        auto_bind_visual=body.auto_bind_visual,
+        overwrite_visual=body.overwrite_visual,
     )
+    bound_slot = res.get("bound_visual_slot")
     await container.event_bus.publish_and_wait(
         "resource.created", {"resource_id": res["id"], "node_id": body.node_id}
     )
     # Reload metadata enriched by adapter hook
     refreshed = container.storage_service.get_resource(session, res["id"])
-    return container.storage_service.serialize_resource(refreshed)
+    out = container.storage_service.serialize_resource(refreshed)
+    out["bound_visual_slot"] = bound_slot
+    return out
 
 
 @router.post("/resources/upload", status_code=201)
@@ -143,6 +156,8 @@ async def upload_managed_file(
     file: UploadFile = File(...),
     node_id: str | None = Form(default=None),
     role: str = Form(default="primary"),
+    auto_bind_visual: bool = Form(default=True),
+    overwrite_visual: bool = Form(default=False),
     principal: Principal = Depends(require_scope("write:direct")),
     container: AppContainer = Depends(get_container),
     session: Session = Depends(get_db_session),
@@ -154,12 +169,15 @@ async def upload_managed_file(
         content_type=file.content_type,
         node_id=node_id,
         role=role,
+        auto_bind_visual=auto_bind_visual,
+        overwrite_visual=overwrite_visual,
         auto_stage_inbox=True,
         actor_type=principal.actor_type,
         actor_id=principal.actor_id,
     )
     deduplicated = res.get("deduplicated", False)
     inbox_node_id = res.get("inbox_node_id")
+    bound_slot = res.get("bound_visual_slot")
     await container.event_bus.publish_and_wait(
         "resource.created",
         {
@@ -172,9 +190,37 @@ async def upload_managed_file(
     refreshed = container.storage_service.get_resource(session, res["id"])
     out = container.storage_service.serialize_resource(refreshed)
     out["deduplicated"] = deduplicated
+    out["bound_visual_slot"] = bound_slot
     if inbox_node_id is not None:
         out["inbox_node_id"] = inbox_node_id
     return out
+
+
+@router.post("/resources/{resource_id}/extract-icon", status_code=201)
+def extract_resource_icon(
+    resource_id: str,
+    body: ExtractIconBody,
+    owner: Principal = Depends(require_owner_session),
+    container: AppContainer = Depends(get_container),
+    session: Session = Depends(get_db_session),
+) -> dict:
+    res = container.storage_service.get_resource(session, resource_id)
+    if res.storage_mode != "linked" or not res.root_id:
+        from deerport.domain.errors import ValidationError
+
+        raise ValidationError(
+            "Static icon extraction requires a linked local .exe or .ico resource",
+            code="ICON_EXTRACTION_UNAVAILABLE",
+        )
+    return container.tool_registry.extract_local_executable_icon(
+        owner,
+        root_id=res.root_id,
+        rel_path=res.normalized_rel_path,
+        node_id=body.node_id,
+        auto_bind_visual=body.auto_bind_visual,
+        overwrite_visual=body.overwrite_visual,
+        direct_write=True,
+    )
 
 
 @router.post("/resources/{resource_id}/attach")

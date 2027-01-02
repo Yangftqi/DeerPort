@@ -1,8 +1,13 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ArrowUpDown, Columns3, Link2, Paperclip, Play, Star } from "lucide-react";
-import type { NodeSummary, NodeTypeSchemaItem } from "@/lib/api";
-import { buildSteamLaunchUri, parseExternalRef } from "@/lib/externalLinks";
+import type {
+  LaunchTargetItem,
+  NodeSummary,
+  NodeTypeSchemaItem,
+  PlatformSpecItem,
+} from "@/lib/api";
+import { parseExternalRef, resolvePlatformLaunch } from "@/lib/externalLinks";
 import { Badge, Card } from "@/components/ui/primitives";
 
 const TABLE_COLS_KEY = "deerport.table_columns";
@@ -53,11 +58,17 @@ function summarizeProps(node: NodeSummary, schema?: NodeTypeSchemaItem): string 
 export function NodesTableView({
   nodes,
   selectedSchema,
+  platforms = [],
+  hostOpenAvailable = false,
+  onRequestExecLaunch,
   sort,
   onSortChange,
 }: {
   nodes: NodeSummary[];
   selectedSchema?: NodeTypeSchemaItem;
+  platforms?: PlatformSpecItem[];
+  hostOpenAvailable?: boolean;
+  onRequestExecLaunch?: (target: LaunchTargetItem) => void;
   sort: string;
   onSortChange: (nextSort: string) => void;
 }) {
@@ -178,7 +189,11 @@ export function NodesTableView({
           </thead>
           <tbody className="divide-y divide-slate-100">
             {nodes.map((node) => {
-              const steamUri = buildSteamLaunchUri(parseExternalRef(node.properties));
+              const effectiveLaunch = node.default_launch_target;
+              const fallbackPlatformLaunch =
+                effectiveLaunch === undefined
+                  ? resolvePlatformLaunch(parseExternalRef(node.properties), platforms)
+                  : null;
               const visualId = node.icon_resource_id ?? node.cover_resource_id;
               return (
                 <tr
@@ -267,12 +282,53 @@ export function NodesTableView({
                     className="px-3 py-2.5 whitespace-nowrap text-right"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    {steamUri ? (
+                    {effectiveLaunch ? (
+                      !effectiveLaunch.available ? (
+                        <button
+                          type="button"
+                          disabled
+                          title={effectiveLaunch.unavailable_reason ?? "启动目标不可用"}
+                          className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-1 text-[11px] font-medium text-slate-400 cursor-not-allowed"
+                        >
+                          <Play className="h-3 w-3" /> 不可用
+                        </button>
+                      ) : effectiveLaunch.target_type === "external_uri" && effectiveLaunch.uri ? (
+                        <a
+                          href={effectiveLaunch.uri}
+                          title={effectiveLaunch.label}
+                          className="inline-flex items-center gap-1 rounded bg-indigo-50 px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100"
+                        >
+                          <Play className="h-3 w-3" /> {effectiveLaunch.label}
+                        </a>
+                      ) : effectiveLaunch.target_type === "linked_executable" &&
+                        effectiveLaunch.resource_id ? (
+                        <button
+                          type="button"
+                          disabled={!hostOpenAvailable}
+                          title={
+                            hostOpenAvailable
+                              ? `启动: ${effectiveLaunch.label}`
+                              : "仅限宿主机本机启动"
+                          }
+                          onClick={() => onRequestExecLaunch?.(effectiveLaunch)}
+                          className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium ${
+                            hostOpenAvailable
+                              ? "bg-indigo-50 text-indigo-700 hover:bg-indigo-100 cursor-pointer"
+                              : "bg-slate-100 text-slate-400 cursor-not-allowed"
+                          }`}
+                        >
+                          <Play className="h-3 w-3" /> {effectiveLaunch.label}
+                        </button>
+                      ) : (
+                        <span className="text-slate-300">—</span>
+                      )
+                    ) : fallbackPlatformLaunch ? (
                       <a
-                        href={steamUri}
+                        href={fallbackPlatformLaunch.uri}
+                        title={fallbackPlatformLaunch.label}
                         className="inline-flex items-center gap-1 rounded bg-indigo-50 px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100"
                       >
-                        <Play className="h-3 w-3" /> Steam
+                        <Play className="h-3 w-3" /> {fallbackPlatformLaunch.display_name}
                       </a>
                     ) : (
                       <span className="text-slate-300">—</span>

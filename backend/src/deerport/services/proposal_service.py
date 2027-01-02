@@ -16,9 +16,15 @@ from deerport.infra.models import (
     LibraryRoot,
     Node,
     NodeLink,
+    NodeResource,
     Proposal,
     Resource,
     utc_now,
+)
+from deerport.plugins.packager import (
+    compute_directory_content_sha256,
+    inspect_dpplugin_bytes,
+    read_staged_dpplugin_bytes,
 )
 from deerport.services.node_service import NodeService
 
@@ -28,6 +34,9 @@ VALID_PROPOSAL_ACTIONS = {
     "create_link",
     "attach_tags",
     "attach_resource",
+    "attach_vault_resource",
+    "install_plugin",
+    "toggle_plugin",
 }
 
 
@@ -42,10 +51,14 @@ class ProposalService:
     """Handles AI/automation proposals, field-level diffs, human approval, and AuditLog rollback."""
 
     def __init__(
-        self, node_service: NodeService, storage_service: Any | None = None
+        self,
+        node_service: NodeService,
+        storage_service: Any | None = None,
+        plugin_kernel: Any | None = None,
     ) -> None:
         self.node_service = node_service
         self.storage_service = storage_service
+        self.plugin_kernel = plugin_kernel
 
     def create_proposal(
         self,
@@ -154,11 +167,15 @@ class ProposalService:
             abs_file, norm_rel = resolve_safe_path_under_root(Path(root.abs_path), rel_path)
             if not abs_file.exists() or not abs_file.is_file():
                 raise NotFoundError(f"File not found inside library root: {rel_path}")
+            auto_bind_visual = bool(payload.get("auto_bind_visual", True))
+            overwrite_visual = bool(payload.get("overwrite_visual", False))
             payload = {
                 "root_id": root.id,
                 "rel_path": norm_rel,
                 "role": role,
                 "display_name": abs_file.name,
+                "auto_bind_visual": auto_bind_visual,
+                "overwrite_visual": overwrite_visual,
             }
             diff_preview = {
                 "attach_resource": {
@@ -169,8 +186,127 @@ class ProposalService:
                     "rel_path": norm_rel,
                     "display_name": abs_file.name,
                     "role": role,
+                    "auto_bind_visual": auto_bind_visual,
+                    "overwrite_visual": overwrite_visual,
                 }
             }
+
+        elif action_type == "attach_vault_resource":
+            if not target_node_id:
+                raise ValidationError("attach_vault_resource proposal requires target_node_id")
+            node = session.get(Node, target_node_id)
+            if node is None:
+                raise NotFoundError(f"Target node '{target_node_id}' not found")
+            resource_id = str(payload.get("resource_id", "")).strip()
+            if not resource_id:
+                raise ValidationError("attach_vault_resource proposal requires 'resource_id'")
+            res = session.get(Resource, resource_id)
+            if res is None or res.storage_mode != "managed":
+                raise NotFoundError(f"Managed vault resource '{resource_id}' not found")
+            role = str(payload.get("role", "attachment")).strip() or "attachment"
+            auto_bind_visual = bool(payload.get("auto_bind_visual", True))
+            overwrite_visual = bool(payload.get("overwrite_visual", False))
+            payload = {
+                "resource_id": res.id,
+                "role": role,
+                "display_name": res.display_name,
+                "sha256": res.sha256,
+                "source_url": payload.get("source_url"),
+                "source_rel_path": payload.get("source_rel_path"),
+                "width": payload.get("width"),
+                "height": payload.get("height"),
+                "auto_bind_visual": auto_bind_visual,
+                "overwrite_visual": overwrite_visual,
+            }
+            diff_preview = {
+                "attach_vault_resource": {
+                    "target_node_id": node.id,
+                    "target_title": node.title,
+                    "resource_id": res.id,
+                    "preview_resource_id": res.id,
+                    "display_name": res.display_name,
+                    "role": role,
+                    "source_url": payload.get("source_url"),
+                    "source_rel_path": payload.get("source_rel_path"),
+                    "width": payload.get("width"),
+                    "height": payload.get("height"),
+                    "sha256": res.sha256,
+                    "auto_bind_visual": auto_bind_visual,
+                    "overwrite_visual": overwrite_visual,
+                }
+            }
+
+        elif action_type == "install_plugin":
+            if self.plugin_kernel is None:
+                raise ValidationError("Plugin kernel is unavailable")
+            staging_id = str(payload.get("staging_id", "")).strip()
+            expected_sha = str(payload.get("package_sha256", "")).strip().lower()
+            if not staging_id or not expected_sha:
+                raise ValidationError("install_plugin proposal requires staging_id and package_sha256")
+            raw = read_staged_dpplugin_bytes(
+                self.plugin_kernel.db.settings.resolved_staging_plugins_dir(),
+                staging_id,
+                expected_sha,
+            )
+            inspected = inspect_dpplugin_bytes(
+                raw, builtin_ids=self.plugin_kernel.builtin_plugin_ids()
+            )
+            existing = self.plugin_kernel._plugins.get(inspected["plugin_id"])
+            operation = "upgrade" if (existing and not existing.builtin) else "install"
+            enable_after = bool(payload.get("enable_after_install", True))
+            bound_summary = {
+                "staging_id": staging_id,
+                "package_sha256": inspected["package_sha256"],
+                "content_sha256": inspected["content_sha256"],
+                "plugin_id": inspected["plugin_id"],
+                "name": inspected["name"],
+                "version": inspected["version"],
+                "runtime": inspected["runtime"],
+                "categories": inspected["categories"],
+                "permissions": inspected["permissions"],
+                "operation": operation,
+                "existing_version": existing.manifest.version if existing else None,
+                "file_count": inspected["file_count"],
+                "executable_files": inspected["executable_files"],
+                "contains_executable_code": inspected["contains_executable_code"],
+                "host_privilege_warning": inspected["host_privilege_warning"],
+                "enable_after_install": enable_after,
+            }
+            payload = dict(bound_summary)
+            target_node_id = None
+            diff_preview = {"install_plugin": dict(bound_summary)}
+
+        elif action_type == "toggle_plugin":
+            if self.plugin_kernel is None:
+                raise ValidationError("Plugin kernel is unavailable")
+            plugin_id = str(payload.get("plugin_id", "")).strip()
+            if not plugin_id or "enabled" not in payload or not isinstance(payload.get("enabled"), bool):
+                raise ValidationError("toggle_plugin proposal requires plugin_id and boolean enabled")
+            lp = self.plugin_kernel._plugins.get(plugin_id)
+            if lp is None:
+                raise NotFoundError(f"Plugin '{plugin_id}' not found")
+            live_content_sha = compute_directory_content_sha256(lp.directory)
+            want_enabled = bool(payload["enabled"])
+            warning = (
+                "Enabling this python_inproc plugin executes its code inside the DeerPort host Python process."
+                if (want_enabled and lp.manifest.runtime == "python_inproc")
+                else None
+            )
+            bound_toggle = {
+                "plugin_id": plugin_id,
+                "name": lp.manifest.name,
+                "enabled": want_enabled,
+                "prior_enabled": lp.enabled,
+                "version": lp.manifest.version,
+                "installed_content_sha256": live_content_sha,
+                "runtime": lp.manifest.runtime,
+                "categories": list(lp.manifest.categories),
+                "permissions": list(lp.manifest.permissions),
+                "host_privilege_warning": warning,
+            }
+            payload = dict(bound_toggle)
+            target_node_id = None
+            diff_preview = {"toggle_plugin": dict(bound_toggle)}
 
         row = Proposal(
             action_type=action_type,
@@ -238,15 +374,64 @@ class ProposalService:
     def approve_proposal(
         self, session: Session, proposal_id: str, *, reviewer: str = "owner"
     ) -> dict[str, Any]:
+        # Atomic single-consumption claim prevents concurrent double-approval side effects
+        claimed = session.execute(
+            text(
+                "UPDATE proposals SET status = 'approving' "
+                "WHERE id = :pid AND status = 'pending'"
+            ),
+            {"pid": proposal_id},
+        )
+        session.commit()
+        if claimed.rowcount != 1:
+            existing = session.get(Proposal, proposal_id)
+            if existing is None:
+                raise NotFoundError(f"Proposal '{proposal_id}' not found")
+            raise ConflictError(f"Proposal is already '{existing.status}'")
+
         prop = session.get(Proposal, proposal_id)
-        if prop is None:
-            raise NotFoundError(f"Proposal '{proposal_id}' not found")
-        if prop.status != "pending":
-            raise ConflictError(f"Proposal is already '{prop.status}'")
-
+        assert prop is not None
         payload = prop.payload_json or {}
-        applied_result: dict[str, Any] = {}
+        external_side_effect_done = False
 
+        try:
+            applied_result = self._apply_proposal_action(
+                session, prop, payload, reviewer=reviewer
+            )
+            # Plugin install/toggle already committed external filesystem/runtime/DB side effects;
+            # never revert status back to 'pending' if finalizing the proposal row fails.
+            if prop.action_type in ("install_plugin", "toggle_plugin"):
+                external_side_effect_done = True
+            prop.status = "approved"
+            prop.reviewed_at_utc = utc_now()
+            session.commit()
+        except Exception:
+            session.rollback()
+            if not external_side_effect_done:
+                session.execute(
+                    text(
+                        "UPDATE proposals SET status = 'pending' "
+                        "WHERE id = :pid AND status = 'approving'"
+                    ),
+                    {"pid": proposal_id},
+                )
+                session.commit()
+            raise
+
+        session.refresh(prop)
+        out = self.serialize_proposal(prop)
+        out["applied_result"] = applied_result
+        return out
+
+    def _apply_proposal_action(
+        self,
+        session: Session,
+        prop: Proposal,
+        payload: dict[str, Any],
+        *,
+        reviewer: str,
+    ) -> dict[str, Any]:
+        applied_result: dict[str, Any] = {}
         if prop.action_type == "create_node":
             applied_result = self.node_service.create_node(
                 session,
@@ -323,14 +508,40 @@ class ProposalService:
                 raise ValidationError("Proposal missing target_node_id")
             if self.storage_service is None:
                 raise ValidationError("Storage service is unavailable to apply attach_resource")
+            target_node = session.get(Node, prop.target_node_id)
+            if target_node is None:
+                raise NotFoundError(f"Node '{prop.target_node_id}' not found")
+            before_visuals = {
+                "cover_resource_id": target_node.cover_resource_id,
+                "cover_portrait_resource_id": target_node.cover_portrait_resource_id,
+                "icon_resource_id": target_node.icon_resource_id,
+            }
+            existing_before = self.storage_service.find_linked_resource(
+                session, root_id=payload["root_id"], rel_path=payload["rel_path"]
+            )
+            existing_nr = (
+                session.get(NodeResource, (prop.target_node_id, existing_before["id"]))
+                if existing_before
+                else None
+            )
+            was_attached = existing_nr is not None
+            prior_role = existing_nr.role if existing_nr is not None else None
             applied_result = self.storage_service.link_local_file(
                 session,
                 root_id=payload["root_id"],
                 rel_path=payload["rel_path"],
                 node_id=prop.target_node_id,
                 role=payload.get("role", "primary"),
+                auto_bind_visual=bool(payload.get("auto_bind_visual", True)),
+                overwrite_visual=bool(payload.get("overwrite_visual", False)),
                 commit=False,
             )
+            session.flush()
+            after_visuals = {
+                "cover_resource_id": target_node.cover_resource_id,
+                "cover_portrait_resource_id": target_node.cover_portrait_resource_id,
+                "icon_resource_id": target_node.icon_resource_id,
+            }
             session.add(
                 AuditLog(
                     actor_type="user",
@@ -338,24 +549,140 @@ class ProposalService:
                     action="resource.attach",
                     entity_type="node",
                     entity_id=prop.target_node_id,
-                    before_snapshot_json=None,
+                    before_snapshot_json={
+                        **before_visuals,
+                        "was_attached": was_attached,
+                        "prior_role": prior_role,
+                    },
                     after_snapshot_json={
                         "resource_id": applied_result["id"],
                         "root_id": payload["root_id"],
                         "rel_path": payload["rel_path"],
                         "role": payload.get("role", "primary"),
+                        "bound_visual_slot": applied_result.get("bound_visual_slot"),
+                        **after_visuals,
                     },
                     proposal_id=prop.id,
                 )
             )
 
-        prop.status = "approved"
-        prop.reviewed_at_utc = utc_now()
-        session.commit()
-        session.refresh(prop)
-        out = self.serialize_proposal(prop)
-        out["applied_result"] = applied_result
-        return out
+        elif prop.action_type == "attach_vault_resource":
+            if not prop.target_node_id:
+                raise ValidationError("Proposal missing target_node_id")
+            if self.storage_service is None:
+                raise ValidationError("Storage service is unavailable to apply attach_vault_resource")
+            target_node = session.get(Node, prop.target_node_id)
+            if target_node is None:
+                raise NotFoundError(f"Node '{prop.target_node_id}' not found")
+            res_obj = session.get(Resource, payload["resource_id"])
+            if res_obj is None or res_obj.storage_mode != "managed":
+                raise NotFoundError(f"Managed vault resource '{payload['resource_id']}' not found")
+            before_visuals = {
+                "cover_resource_id": target_node.cover_resource_id,
+                "cover_portrait_resource_id": target_node.cover_portrait_resource_id,
+                "icon_resource_id": target_node.icon_resource_id,
+            }
+            existing_nr = session.get(NodeResource, (prop.target_node_id, res_obj.id))
+            was_attached = existing_nr is not None
+            prior_role = existing_nr.role if existing_nr is not None else None
+            role = payload.get("role", "attachment")
+            self.storage_service._attach_resource_internal(
+                session, prop.target_node_id, res_obj.id, role=role
+            )
+            bound_slot = self.storage_service._apply_auto_bind_visual(
+                session,
+                node_id=prop.target_node_id,
+                resource=res_obj,
+                role=role,
+                auto_bind_visual=bool(payload.get("auto_bind_visual", True)),
+                overwrite_visual=bool(payload.get("overwrite_visual", False)),
+            )
+            session.flush()
+            applied_result = self.storage_service.serialize_resource(res_obj)
+            applied_result["bound_visual_slot"] = bound_slot
+            after_visuals = {
+                "cover_resource_id": target_node.cover_resource_id,
+                "cover_portrait_resource_id": target_node.cover_portrait_resource_id,
+                "icon_resource_id": target_node.icon_resource_id,
+            }
+            session.add(
+                AuditLog(
+                    actor_type="user",
+                    actor_id=reviewer,
+                    action="resource.attach",
+                    entity_type="node",
+                    entity_id=prop.target_node_id,
+                    before_snapshot_json={
+                        **before_visuals,
+                        "was_attached": was_attached,
+                        "prior_role": prior_role,
+                    },
+                    after_snapshot_json={
+                        "resource_id": res_obj.id,
+                        "source_url": payload.get("source_url"),
+                        "source_rel_path": payload.get("source_rel_path"),
+                        "role": role,
+                        "bound_visual_slot": bound_slot,
+                        **after_visuals,
+                    },
+                    proposal_id=prop.id,
+                )
+            )
+
+        elif prop.action_type == "install_plugin":
+            if self.plugin_kernel is None:
+                raise ValidationError("Plugin kernel is unavailable")
+            # Consume ONLY immutable staged object & verify bound SHA-256 (never re-reading mutable LibraryRoot)
+            applied_result = self.plugin_kernel.install_staged_package(
+                staging_id=str(payload["staging_id"]),
+                expected_package_sha256=str(payload["package_sha256"]),
+                enable_after_install=bool(payload.get("enable_after_install", True)),
+                actor_id=reviewer,
+                proposal_id=prop.id,
+            )
+
+        elif prop.action_type == "toggle_plugin":
+            if self.plugin_kernel is None:
+                raise ValidationError("Plugin kernel is unavailable")
+            plugin_id = str(payload["plugin_id"])
+            want_enabled = bool(payload["enabled"])
+            lp = self.plugin_kernel._plugins.get(plugin_id)
+            if lp is None:
+                raise NotFoundError(f"Plugin '{plugin_id}' not found")
+            if want_enabled:
+                # Re-verify exact installed version & live canonical content SHA-256 before enabling (D-R1-2)
+                live_sha = compute_directory_content_sha256(lp.directory)
+                if (
+                    lp.manifest.version != payload.get("version")
+                    or live_sha != payload.get("installed_content_sha256")
+                ):
+                    raise ConflictError(
+                        "Installed plugin version or directory content changed since proposal creation; "
+                        "please submit a new approval proposal",
+                        code="PLUGIN_CONTENT_DRIFT",
+                    )
+            prior_enabled = lp.enabled
+            applied_result = self.plugin_kernel.update_plugin_config(
+                plugin_id, enabled=want_enabled
+            )
+            session.add(
+                AuditLog(
+                    actor_type="user",
+                    actor_id=reviewer,
+                    action="plugin.toggle",
+                    entity_type="plugin",
+                    entity_id=plugin_id,
+                    before_snapshot_json={"enabled": prior_enabled, "version": lp.manifest.version},
+                    after_snapshot_json={
+                        "enabled": want_enabled,
+                        "version": lp.manifest.version,
+                        "installed_content_sha256": payload.get("installed_content_sha256"),
+                    },
+                    proposal_id=prop.id,
+                )
+            )
+
+        return applied_result
 
     def batch_approve_proposals(
         self, session: Session, proposal_ids: list[str], *, reviewer: str = "owner"
@@ -824,6 +1151,58 @@ class ProposalService:
                 "rolled_back_audit_id": audit_id,
                 "action": "deleted_created_node",
                 "entity_id": log.entity_id,
+            }
+
+        if log.entity_type == "node" and log.action == "resource.attach":
+            node = session.get(Node, log.entity_id)
+            if node is None:
+                raise NotFoundError(f"Node '{log.entity_id}' no longer exists")
+            before_snap = log.before_snapshot_json or {}
+            after_snap = log.after_snapshot_json or {}
+            res_id = after_snap.get("resource_id")
+            reverted_visuals: list[str] = []
+            for vfield in (
+                "cover_resource_id",
+                "cover_portrait_resource_id",
+                "icon_resource_id",
+            ):
+                if vfield in before_snap and before_snap.get(vfield) != after_snap.get(vfield):
+                    if getattr(node, vfield) == after_snap.get(vfield) or force:
+                        setattr(node, vfield, before_snap.get(vfield))
+                        reverted_visuals.append(vfield)
+            detached = False
+            restored_role: str | None = None
+            if res_id:
+                nr = session.get(NodeResource, (node.id, str(res_id)))
+                if nr is not None:
+                    if not before_snap.get("was_attached", False):
+                        session.delete(nr)
+                        detached = True
+                    elif before_snap.get("prior_role"):
+                        nr.role = str(before_snap["prior_role"])
+                        restored_role = nr.role
+            session.add(
+                AuditLog(
+                    actor_type="user",
+                    actor_id=f"rollback:{actor_id}",
+                    action="resource.rollback_detach",
+                    entity_type="node",
+                    entity_id=node.id,
+                    before_snapshot_json=after_snap,
+                    after_snapshot_json={
+                        "detached_resource_id": res_id if detached else None,
+                        "restored_role": restored_role,
+                        "reverted_visuals": reverted_visuals,
+                    },
+                )
+            )
+            session.commit()
+            return {
+                "rolled_back_audit_id": audit_id,
+                "action": "rolled_back_resource_attach",
+                "detached": detached,
+                "restored_role": restored_role,
+                "reverted_visuals": reverted_visuals,
             }
 
         if log.entity_type == "node_link" and log.action == "link.create":

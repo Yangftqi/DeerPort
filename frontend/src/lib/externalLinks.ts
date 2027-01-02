@@ -1,6 +1,6 @@
-/** Controlled external link, Steam protocol URI builder, and visual cover fallback helpers. */
+/** Platform-agnostic external link, plugin-registered URI builder, and visual cover fallback helpers. */
 
-import type { NodeSummary } from "@/lib/api";
+import type { NodeSummary, PlatformSpecItem } from "@/lib/api";
 
 export interface ExternalRefValue {
   platform: string;
@@ -8,7 +8,25 @@ export interface ExternalRefValue {
   url?: string;
 }
 
+export interface ResolvedPlatformLaunch {
+  platform_key: string;
+  display_name: string;
+  provider_plugin_id: string;
+  uri: string;
+  label: string;
+}
+
 export type GalleryAspect = "landscape" | "portrait";
+
+const FORBIDDEN_SCHEMES = new Set([
+  "javascript",
+  "data",
+  "vbscript",
+  "file",
+  "blob",
+  "about",
+  "cmd",
+]);
 
 const EXECUTABLE_EXTS = new Set([
   ".exe",
@@ -69,16 +87,67 @@ export function parseExternalRef(
   return { platform, id, url: url || undefined };
 }
 
-/** Build a controlled steam://rungameid/<digits> launch URI only for verified Steam numeric AppIDs. */
-export function buildSteamLaunchUri(ext: ExternalRefValue | null): string | null {
-  if (!ext) return null;
-  if (ext.platform.toLowerCase() !== "steam") return null;
-  if (!/^\d+$/.test(ext.id)) return null;
-  return `steam://rungameid/${ext.id}`;
+function matchPlatformSpec(
+  ext: ExternalRefValue,
+  platforms: PlatformSpecItem[]
+): PlatformSpecItem | null {
+  const target = ext.platform.toLowerCase();
+  for (const spec of platforms) {
+    if (spec.platform_key.toLowerCase() !== target) continue;
+    try {
+      const re = new RegExp(`^(?:${spec.id_pattern})$`);
+      if (!re.test(ext.id)) return null;
+    } catch {
+      return null;
+    }
+    return spec;
+  }
+  return null;
 }
 
-/** Return a validated http/https external URL (or default Steam store page for numeric Steam AppIDs). */
-export function getSafeExternalHttpUrl(ext: ExternalRefValue | null): string | null {
+/** Validate a URI against http(s) or the allowed_schemes declared by a registered platform plugin. */
+export function isAllowedProtocolUri(uri: string, allowedSchemes: string[]): boolean {
+  const trimmed = uri.trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) return false;
+  const idx = trimmed.indexOf("://");
+  if (idx <= 0) return false;
+  const scheme = trimmed.slice(0, idx).toLowerCase();
+  if (FORBIDDEN_SCHEMES.has(scheme)) return false;
+  if (scheme === "http" || scheme === "https") {
+    try {
+      const u = new URL(trimmed);
+      return Boolean(u.host);
+    } catch {
+      return false;
+    }
+  }
+  return allowedSchemes.some((s) => s.toLowerCase() === scheme);
+}
+
+/** Resolve a platform launch URI strictly from currently enabled platform adapter plugins. */
+export function resolvePlatformLaunch(
+  ext: ExternalRefValue | null,
+  platforms: PlatformSpecItem[]
+): ResolvedPlatformLaunch | null {
+  if (!ext || platforms.length === 0) return null;
+  const spec = matchPlatformSpec(ext, platforms);
+  if (!spec || !spec.launch_uri_template) return null;
+  const uri = spec.launch_uri_template.replace("{id}", ext.id);
+  if (!isAllowedProtocolUri(uri, spec.allowed_schemes)) return null;
+  return {
+    platform_key: spec.platform_key,
+    display_name: spec.display_name,
+    provider_plugin_id: spec.provider_plugin_id,
+    uri,
+    label: spec.launch_label || `通过 ${spec.display_name} 启动`,
+  };
+}
+
+/** Return a validated http/https external URL (or plugin-declared store_url_template fallback). */
+export function getSafeExternalHttpUrl(
+  ext: ExternalRefValue | null,
+  platforms: PlatformSpecItem[] = []
+): string | null {
   if (!ext) return null;
   if (ext.url) {
     try {
@@ -91,8 +160,17 @@ export function getSafeExternalHttpUrl(ext: ExternalRefValue | null): string | n
     }
     return null;
   }
-  if (ext.platform.toLowerCase() === "steam" && /^\d+$/.test(ext.id)) {
-    return `https://store.steampowered.com/app/${ext.id}/`;
+  const spec = matchPlatformSpec(ext, platforms);
+  if (spec?.store_url_template) {
+    const candidate = spec.store_url_template.replace("{id}", ext.id);
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.toString();
+      }
+    } catch {
+      return null;
+    }
   }
   return null;
 }

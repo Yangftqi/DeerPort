@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { Check, CheckCheck, History, Inbox, RotateCcw, Upload, X } from "lucide-react";
+import { AlertTriangle, Check, CheckCheck, History, Inbox, RotateCcw, Upload, X } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
 import { Badge, Button, Card } from "@/components/ui/primitives";
 
@@ -42,6 +42,9 @@ export function InboxPage() {
       queryClient.invalidateQueries({ queryKey: ["proposals"] });
       queryClient.invalidateQueries({ queryKey: ["nodes"] });
       queryClient.invalidateQueries({ queryKey: ["audit-logs"] });
+      queryClient.invalidateQueries({ queryKey: ["plugins"] });
+      queryClient.invalidateQueries({ queryKey: ["platforms"] });
+      queryClient.invalidateQueries({ queryKey: ["appearance-active"] });
     },
   });
 
@@ -52,6 +55,9 @@ export function InboxPage() {
       queryClient.invalidateQueries({ queryKey: ["proposals"] });
       queryClient.invalidateQueries({ queryKey: ["nodes"] });
       queryClient.invalidateQueries({ queryKey: ["audit-logs"] });
+      queryClient.invalidateQueries({ queryKey: ["plugins"] });
+      queryClient.invalidateQueries({ queryKey: ["platforms"] });
+      queryClient.invalidateQueries({ queryKey: ["appearance-active"] });
     },
   });
 
@@ -326,6 +332,104 @@ export function InboxPage() {
                     理由：{prop.rationale}
                   </p>
                 )}
+
+                {/* Rich preview for single-step visual attachment proposals */}
+                {(prop.action_type === "attach_vault_resource" ||
+                  prop.action_type === "attach_resource") &&
+                  (() => {
+                    const info = (prop.diff_preview?.[prop.action_type] ?? {}) as Record<
+                      string,
+                      unknown
+                    >;
+                    const previewId =
+                      typeof info.preview_resource_id === "string"
+                        ? info.preview_resource_id
+                        : null;
+                    return (
+                      <div className="flex flex-wrap items-center gap-3 rounded-lg border border-indigo-100 bg-indigo-50/40 p-3 text-xs">
+                        {previewId && (
+                          <img
+                            src={`/api/v1/resources/${previewId}/stream`}
+                            alt={String(info.display_name ?? "资源预览")}
+                            className="h-16 w-24 rounded-md border border-slate-200 object-cover bg-white"
+                          />
+                        )}
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-slate-900">
+                              {String(info.display_name ?? info.rel_path ?? "资源挂载")}
+                            </span>
+                            <Badge tone="indigo">槽位：{String(info.role ?? "attachment")}</Badge>
+                            {Boolean(info.auto_bind_visual) && (
+                              <Badge tone="emerald">一步自动绑定</Badge>
+                            )}
+                            {Boolean(info.overwrite_visual) && (
+                              <Badge tone="amber">覆盖现有槽位</Badge>
+                            )}
+                          </div>
+                          {typeof info.source_url === "string" && info.source_url && (
+                            <p className="text-[11px] text-slate-500 break-all">
+                              来源：{info.source_url}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                {/* Rich preview & host privilege warning for high-risk plugin proposals */}
+                {(prop.action_type === "install_plugin" ||
+                  prop.action_type === "toggle_plugin") &&
+                  (() => {
+                    const info = (prop.diff_preview?.[prop.action_type] ?? {}) as Record<
+                      string,
+                      unknown
+                    >;
+                    const warning =
+                      typeof info.host_privilege_warning === "string"
+                        ? info.host_privilege_warning
+                        : null;
+                    const perms = Array.isArray(info.permissions)
+                      ? (info.permissions as string[])
+                      : [];
+                    return (
+                      <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/50 p-3 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-slate-900">
+                            {String(info.name ?? info.plugin_id ?? "插件操作")} (
+                            {String(info.plugin_id ?? "")})
+                          </span>
+                          {typeof info.version === "string" && (
+                            <Badge tone="slate">v{info.version}</Badge>
+                          )}
+                          <Badge tone="indigo">{String(info.runtime ?? "unknown")}</Badge>
+                          {prop.action_type === "install_plugin" ? (
+                            <Badge tone="amber">
+                              {info.operation === "upgrade" ? "覆盖升级" : "全新安装"}
+                            </Badge>
+                          ) : (
+                            <Badge tone={info.enabled ? "emerald" : "slate"}>
+                              {info.enabled ? "请求启用" : "请求停用"}
+                            </Badge>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-600 break-all">
+                          声明权限：{perms.length > 0 ? perms.join(", ") : "无"}
+                          {typeof info.package_sha256 === "string" &&
+                            ` · 包 SHA-256: ${info.package_sha256}`}
+                          {typeof info.installed_content_sha256 === "string" &&
+                            ` · 内容摘要: ${info.installed_content_sha256}`}
+                        </p>
+                        {warning && (
+                          <div className="flex items-start gap-2 rounded-md border border-rose-300 bg-rose-50 px-2.5 py-2 text-rose-800">
+                            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-rose-600" />
+                            <span>{warning}</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                 <pre className="overflow-x-auto rounded-lg bg-slate-900 p-3 text-xs text-slate-100">
                   {JSON.stringify(prop.diff_preview, null, 2)}
                 </pre>

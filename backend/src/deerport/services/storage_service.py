@@ -27,8 +27,22 @@ from deerport.infra.filesystem import (
     resolve_safe_path_under_root,
     stream_upload_to_temp,
 )
-from deerport.infra.models import AuditLog, LibraryRoot, Node, NodeResource, Resource
+from deerport.infra.models import (
+    AuditLog,
+    LibraryRoot,
+    Node,
+    NodeLaunchTarget,
+    NodeResource,
+    Resource,
+)
 from deerport.services.node_service import NodeService
+from deerport.services.text_preview import MAX_PREVIEW_BYTES, read_safe_text_preview
+
+_ROLE_TO_VISUAL_FIELD: dict[str, str] = {
+    "cover_landscape": "cover_resource_id",
+    "cover_portrait": "cover_portrait_resource_id",
+    "icon": "icon_resource_id",
+}
 
 
 def _serialize_dt(value: Any) -> str | None:
@@ -201,6 +215,57 @@ class StorageService:
             raise ForbiddenError(f"Library root '{root.name}' is disabled")
         return root
 
+    def read_local_text_preview(
+        self,
+        session: Session,
+        *,
+        root_id: str,
+        rel_path: str,
+        max_bytes: int = MAX_PREVIEW_BYTES,
+        encoding: str | None = None,
+    ) -> dict[str, Any]:
+        """Safely read and sanitize a bounded text preview under an enabled LibraryRoot."""
+        root = self._get_enabled_root(session, root_id)
+        all_roots = session.scalars(select(LibraryRoot)).all()
+        redact_paths = [Path(r.abs_path) for r in all_roots if r.abs_path] + [
+            self.settings.resolved_data_dir(),
+            self.settings.resolved_vault_dir(),
+        ]
+        return read_safe_text_preview(
+            root_id=root.id,
+            root_abs_path=Path(root.abs_path),
+            rel_path=rel_path,
+            max_bytes=max_bytes,
+            encoding=encoding,
+            host_paths_to_redact=redact_paths,
+        )
+
+    def _apply_auto_bind_visual(
+        self,
+        session: Session,
+        *,
+        node_id: str,
+        resource: Resource,
+        role: str,
+        auto_bind_visual: bool,
+        overwrite_visual: bool,
+    ) -> str | None:
+        if not auto_bind_visual:
+            return None
+        field = _ROLE_TO_VISUAL_FIELD.get(role)
+        if not field:
+            return None
+        if not (resource.mime_type or "").lower().startswith("image/"):
+            return None
+        node = session.get(Node, node_id)
+        if node is None:
+            return None
+        current_val = getattr(node, field, None)
+        if current_val is None or overwrite_visual:
+            setattr(node, field, resource.id)
+            return role
+        return None
+
     # --- Linked & Managed Resources ---
 
     def link_local_file(
@@ -211,6 +276,8 @@ class StorageService:
         rel_path: str,
         node_id: str | None = None,
         role: str = "primary",
+        auto_bind_visual: bool = True,
+        overwrite_visual: bool = False,
         commit: bool = True,
     ) -> dict[str, Any]:
         root = self._get_enabled_root(session, root_id)
@@ -247,15 +314,26 @@ class StorageService:
             existing.size_bytes = abs_file.stat().st_size
             resource = existing
 
+        bound_visual_slot: str | None = None
         if node_id:
             self._attach_resource_internal(session, node_id, resource.id, role=role)
+            bound_visual_slot = self._apply_auto_bind_visual(
+                session,
+                node_id=node_id,
+                resource=resource,
+                role=role,
+                auto_bind_visual=auto_bind_visual,
+                overwrite_visual=overwrite_visual,
+            )
 
         if commit:
             session.commit()
             session.refresh(resource)
         else:
             session.flush()
-        return self.serialize_resource(resource)
+        data = self.serialize_resource(resource)
+        data["bound_visual_slot"] = bound_visual_slot
+        return data
 
     def find_linked_resource(
         self, session: Session, *, root_id: str, rel_path: str
@@ -295,6 +373,8 @@ class StorageService:
         content_type: str | None = None,
         node_id: str | None = None,
         role: str = "primary",
+        auto_bind_visual: bool = True,
+        overwrite_visual: bool = False,
         auto_stage_inbox: bool = True,
         actor_type: str = "user",
         actor_id: str = "owner",
@@ -359,8 +439,17 @@ class StorageService:
                 session.flush()
 
             inbox_node_id: str | None = None
+            bound_visual_slot: str | None = None
             if node_id:
                 self._attach_resource_internal(session, node_id, resource.id, role=role)
+                bound_visual_slot = self._apply_auto_bind_visual(
+                    session,
+                    node_id=node_id,
+                    resource=resource,
+                    role=role,
+                    auto_bind_visual=auto_bind_visual,
+                    overwrite_visual=overwrite_visual,
+                )
             elif auto_stage_inbox and self.get_resource_node_count(session, resource.id) == 0:
                 # Atomically stage standalone upload into Inbox within the SAME DB transaction
                 title = Path(safe_name).stem or safe_name
@@ -384,6 +473,7 @@ class StorageService:
             session.refresh(resource)
             data = self.serialize_resource(resource)
             data["deduplicated"] = deduplicated
+            data["bound_visual_slot"] = bound_visual_slot
             if inbox_node_id is not None:
                 data["inbox_node_id"] = inbox_node_id
             return data
@@ -450,6 +540,18 @@ class StorageService:
                 node.cover_portrait_resource_id = None
             if node.icon_resource_id == resource_id:
                 node.icon_resource_id = None
+            # Node-scoped cleanup: remove ONLY launch targets matching BOTH (node_id, resource_id)
+            node_targets = session.scalars(
+                select(NodeLaunchTarget).where(
+                    NodeLaunchTarget.node_id == node_id,
+                    NodeLaunchTarget.resource_id == resource_id,
+                )
+            ).all()
+            removed_target_ids = {t.id for t in node_targets}
+            if node.default_launch_target_id in removed_target_ids:
+                node.default_launch_target_id = None
+            for target in node_targets:
+                session.delete(target)
         session.execute(
             delete(NodeResource).where(
                 NodeResource.node_id == node_id,

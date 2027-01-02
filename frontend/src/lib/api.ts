@@ -153,6 +153,27 @@ export interface ResourceItem {
   created_at_utc: string;
 }
 
+export interface LaunchTargetItem {
+  id: string | null;
+  node_id: string;
+  target_type: "linked_executable" | "external_uri";
+  label: string;
+  resource_id: string | null;
+  display_name: string | null;
+  normalized_rel_path: string | null;
+  root_name: string | null;
+  uri: string | null;
+  platform_key: string | null;
+  provider_plugin_id: string | null;
+  sort_order: number;
+  is_default: boolean;
+  is_fallback: boolean;
+  available: boolean;
+  unavailable_reason: string | null;
+  created_at_utc: string | null;
+  updated_at_utc: string | null;
+}
+
 export interface NodeSummary {
   id: string;
   type_key: string;
@@ -163,6 +184,8 @@ export interface NodeSummary {
   cover_resource_id: string | null;
   cover_portrait_resource_id: string | null;
   icon_resource_id: string | null;
+  default_launch_target_id?: string | null;
+  default_launch_target?: LaunchTargetItem | null;
   tags: TagItem[];
   average_tag_rating: number | null;
   rated_tag_count: number;
@@ -177,6 +200,7 @@ export interface NodeDetail extends NodeSummary {
   outgoing_links: NodeLinkItem[];
   incoming_links: NodeLinkItem[];
   resources: ResourceItem[];
+  launch_targets?: LaunchTargetItem[];
 }
 
 export interface ProposalItem {
@@ -213,18 +237,53 @@ export interface LibraryRootItem {
   created_at_utc: string;
 }
 
+export type PluginCategory =
+  | "appearance"
+  | "external_library"
+  | "launch_provider"
+  | "media_adapter"
+  | "metadata_scraper"
+  | "automation_hook";
+
+export interface PlatformSpecItem {
+  platform_key: string;
+  display_name: string;
+  provider_plugin_id: string;
+  allowed_schemes: string[];
+  launch_uri_template: string | null;
+  store_url_template: string | null;
+  id_pattern: string;
+  launch_label: string;
+}
+
+export interface AppearanceSpecItem {
+  theme_id: string;
+  display_name: string;
+  theme_file: string | null;
+  tokens: Record<string, string>;
+}
+
 export interface PluginItem {
   plugin_id: string;
   name: string;
   version: string;
+  min_deerport_version?: string;
   description: string;
+  categories: PluginCategory[];
   runtime: string;
   builtin: boolean;
+  source_type?: "builtin" | "user_installed";
+  installed_version?: string | null;
+  package_sha256?: string | null;
+  installed_content_sha256?: string | null;
+  installed_at_utc?: string | null;
   enabled: boolean;
   status: string;
   error: string | null;
   permissions: string[];
   capabilities: Array<{ type: string; id: string; title: string; description?: string }>;
+  platform_specs: Omit<PlatformSpecItem, "provider_plugin_id">[];
+  appearance_spec?: AppearanceSpecItem | null;
   config_schema: Record<string, unknown>;
   config: Record<string, unknown>;
   ui_slots: Array<{
@@ -234,6 +293,34 @@ export interface PluginItem {
     entry_url?: string | null;
     schema_def?: Record<string, unknown>;
   }>;
+}
+
+export interface PluginPreflightResult {
+  staging_id: string;
+  plugin_id: string;
+  name: string;
+  version: string;
+  description: string;
+  categories: PluginCategory[];
+  runtime: string;
+  permissions: string[];
+  package_sha256: string;
+  content_sha256: string;
+  file_count: number;
+  contains_executable_code: boolean;
+  host_privilege_warning: string | null;
+  operation: "install" | "upgrade";
+  existing_version: string | null;
+}
+
+export interface ActiveAppearanceResult {
+  active_themes: Array<{
+    plugin_id: string;
+    theme_id: string;
+    display_name: string;
+    token_count: number;
+  }>;
+  tokens: Record<string, string>;
 }
 
 export interface LlmProviderItem {
@@ -279,34 +366,6 @@ export interface CopilotMessageItem {
   }>;
   referenced_node_id: string | null;
   created_at_utc: string;
-}
-
-export interface GraphNodeItem {
-  id: string;
-  title: string;
-  type_key: string;
-  lifecycle_state: "inbox" | "active" | "archived";
-  icon_resource_id: string | null;
-  cover_resource_id: string | null;
-  average_tag_rating: number | null;
-  degree: number;
-}
-
-export interface GraphEdgeItem {
-  id: string;
-  source: string;
-  target: string;
-  relation_type: string;
-  origin: string;
-}
-
-export interface GraphResponse {
-  nodes: GraphNodeItem[];
-  edges: GraphEdgeItem[];
-  truncated: boolean;
-  total_matched: number;
-  center_node_id: string | null;
-  depth: number;
 }
 
 // --- API Methods ---
@@ -386,29 +445,6 @@ export const api = {
       has_more: boolean;
     }>(`/api/v1/nodes?${qs.toString()}`);
   },
-  getGraph: (params: {
-    q?: string;
-    type_key?: string;
-    lifecycle_state?: string;
-    tag?: string;
-    rating_min?: number;
-    rating_max?: number;
-    center_node_id?: string | null;
-    depth?: number;
-    max_nodes?: number;
-  }) => {
-    const qs = new URLSearchParams();
-    if (params.q) qs.set("q", params.q);
-    if (params.type_key) qs.set("type_key", params.type_key);
-    if (params.lifecycle_state) qs.set("lifecycle_state", params.lifecycle_state);
-    if (params.tag) qs.set("tag", params.tag);
-    if (params.rating_min !== undefined) qs.set("rating_min", String(params.rating_min));
-    if (params.rating_max !== undefined) qs.set("rating_max", String(params.rating_max));
-    if (params.center_node_id) qs.set("center_node_id", params.center_node_id);
-    if (params.depth) qs.set("depth", String(params.depth));
-    if (params.max_nodes) qs.set("max_nodes", String(params.max_nodes));
-    return request<GraphResponse>(`/api/v1/graph?${qs.toString()}`);
-  },
   getNode: (nodeId: string) => request<NodeDetail>(`/api/v1/nodes/${nodeId}`),
   createNode: (body: {
     type_key: string;
@@ -439,11 +475,49 @@ export const api = {
       clear_cover_portrait?: boolean;
       icon_resource_id?: string | null;
       clear_icon?: boolean;
+      default_launch_target_id?: string | null;
+      clear_default_launch_target?: boolean;
     }
   ) =>
     request<NodeDetail>(`/api/v1/nodes/${nodeId}`, {
       method: "PATCH",
       body: JSON.stringify(body),
+    }),
+  listLaunchTargets: (nodeId: string) =>
+    request<{
+      items: LaunchTargetItem[];
+      default_launch_target_id: string | null;
+      effective_default: LaunchTargetItem | null;
+    }>(`/api/v1/nodes/${nodeId}/launch-targets`),
+  createLaunchTarget: (
+    nodeId: string,
+    body: {
+      target_type: "linked_executable" | "external_uri";
+      label: string;
+      resource_id?: string | null;
+      uri?: string | null;
+      platform_key?: string | null;
+      provider_plugin_id?: string | null;
+      sort_order?: number;
+      set_as_default?: boolean;
+    }
+  ) =>
+    request<LaunchTargetItem>(`/api/v1/nodes/${nodeId}/launch-targets`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateLaunchTarget: (
+    nodeId: string,
+    targetId: string,
+    body: { label?: string; uri?: string; sort_order?: number }
+  ) =>
+    request<LaunchTargetItem>(`/api/v1/nodes/${nodeId}/launch-targets/${targetId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteLaunchTarget: (nodeId: string, targetId: string) =>
+    request<void>(`/api/v1/nodes/${nodeId}/launch-targets/${targetId}`, {
+      method: "DELETE",
     }),
   setNodeVisuals: (
     nodeId: string,
@@ -576,9 +650,10 @@ export const api = {
       { method: "POST" }
     ),
 
-  // Plugins
-  listPlugins: () =>
-    request<{
+  // Plugins & Platforms
+  listPlugins: (category?: string) => {
+    const qs = category ? `?category=${encodeURIComponent(category)}` : "";
+    return request<{
       items: PluginItem[];
       dead_letters: Array<{
         event_name: string;
@@ -586,7 +661,81 @@ export const api = {
         error: string;
         timestamp_utc: string;
       }>;
-    }>("/api/v1/plugins"),
+    }>(`/api/v1/plugins${qs}`);
+  },
+  listPlatforms: () => request<{ items: PlatformSpecItem[] }>("/api/v1/plugins/platforms"),
+  getActiveAppearance: () => request<ActiveAppearanceResult>("/api/v1/plugins/appearance/active"),
+  inspectPluginPackage: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return request<PluginPreflightResult>("/api/v1/plugins/packages/inspect", {
+      method: "POST",
+      body: fd,
+    });
+  },
+  installPluginPackage: (body: {
+    staging_id: string;
+    package_sha256: string;
+    enable_after_install?: boolean;
+  }) =>
+    request<{ operation: string; plugin: PluginItem; cleanup_pending: boolean }>(
+      "/api/v1/plugins/packages/install",
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  uninstallPlugin: (pluginId: string) =>
+    request<{ uninstalled_plugin_id: string; trash_entry: string }>(
+      `/api/v1/plugins/${encodeURIComponent(pluginId)}`,
+      { method: "DELETE" }
+    ),
+  exportPluginBlob: async (pluginId: string): Promise<{ blob: Blob; filename: string }> => {
+    const res = await fetch(`/api/v1/plugins/${encodeURIComponent(pluginId)}/export`, {
+      method: "POST",
+      credentials: "include",
+    });
+    if (!res.ok) {
+      let msg = `导出失败 (${res.status})`;
+      try {
+        const j = await res.json();
+        if (j?.message) msg = j.message;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(res.status, "PLUGIN_EXPORT_FAILED", msg);
+    }
+    const cd = res.headers.get("content-disposition") || "";
+    const match = cd.match(/filename="([^"]+)"/);
+    return { blob: await res.blob(), filename: match?.[1] || `${pluginId}.dpplugin` };
+  },
+  scaffoldPluginBlob: async (body: {
+    plugin_id: string;
+    name: string;
+    category: PluginCategory;
+    description?: string;
+    version?: string;
+  }): Promise<{ blob: Blob; filename: string }> => {
+    const res = await fetch("/api/v1/plugins/packages/scaffold", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      let msg = `生成骨架失败 (${res.status})`;
+      try {
+        const j = await res.json();
+        if (j?.message) msg = j.message;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(res.status, "PLUGIN_SCAFFOLD_FAILED", msg);
+    }
+    const cd = res.headers.get("content-disposition") || "";
+    const match = cd.match(/filename="([^"]+)"/);
+    return {
+      blob: await res.blob(),
+      filename: match?.[1] || `${body.plugin_id}-${body.version || "0.1.0"}.dpplugin`,
+    };
+  },
   updatePlugin: (pluginId: string, body: { enabled?: boolean; config?: Record<string, unknown> }) =>
     request<PluginItem>(`/api/v1/plugins/${pluginId}`, {
       method: "PATCH",

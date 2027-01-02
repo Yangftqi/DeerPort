@@ -408,19 +408,19 @@ def test_host_open_managed_cas_uses_extension_copy_and_preserves_linked(
     assert p3 in owned_now
 
     # Reparse/symlink cache subdirectory or target is strictly rejected BEFORE touching disk
-    monkeypatch.setattr(
-        fs_mod,
-        "_is_reparse_or_symlink",
-        lambda p: p.name == ".deerport_host_open_v1",
-    )
-    try:
-        fs_mod.prepare_host_open_preview_copy(
-            old_src1, small_cache, resource_id="dddddddddddd", display_name="d.pdf"
+    with monkeypatch.context() as mp_reparse:
+        mp_reparse.setattr(
+            fs_mod,
+            "_is_reparse_or_symlink",
+            lambda p: p.name == ".deerport_host_open_v1",
         )
-        raise AssertionError("Expected SecurityBoundaryError for reparse managed_dir")
-    except SecurityBoundaryError as exc:
-        assert exc.code == "HOST_OPEN_CACHE_UNSAFE"
-    monkeypatch.undo()
+        try:
+            fs_mod.prepare_host_open_preview_copy(
+                old_src1, small_cache, resource_id="dddddddddddd", display_name="d.pdf"
+            )
+            raise AssertionError("Expected SecurityBoundaryError for reparse managed_dir")
+        except SecurityBoundaryError as exc:
+            assert exc.code == "HOST_OPEN_CACHE_UNSAFE"
 
     # S2-R2-1 regression: (a) chmod(0o444) failure during preview creation fails closed & cleans tmp,
     # (b) failed unlink during prune restores read-only, and (c) a writable preview is never reused
@@ -437,15 +437,15 @@ def test_host_open_managed_cas_uses_extension_copy_and_preserves_linked(
             raise PermissionError("Simulated chmod 0444 failure")
         return orig_chmod(self, mode)
 
-    monkeypatch.setattr(Path, "chmod", fail_readonly_chmod)
-    try:
-        fs_mod.prepare_host_open_preview_copy(
-            ro_src, ro_cache, resource_id="eeeeeeeeeeee", display_name="fail.pdf"
-        )
-        raise AssertionError("Expected ValidationError on chmod(0o444) failure")
-    except ValidationError as exc:
-        assert exc.code == "HOST_OPEN_PREVIEW_FAILED"
-    monkeypatch.setattr(Path, "chmod", orig_chmod)
+    with monkeypatch.context() as mp_chmod:
+        mp_chmod.setattr(Path, "chmod", fail_readonly_chmod)
+        try:
+            fs_mod.prepare_host_open_preview_copy(
+                ro_src, ro_cache, resource_id="eeeeeeeeeeee", display_name="fail.pdf"
+            )
+            raise AssertionError("Expected ValidationError on chmod(0o444) failure")
+        except ValidationError as exc:
+            assert exc.code == "HOST_OPEN_PREVIEW_FAILED"
     assert list((ro_cache / ".deerport_host_open_v1").iterdir()) == []
 
     # Create a real read-only preview, then simulate locked unlink during eviction -> restored to read-only
@@ -460,11 +460,11 @@ def test_host_open_managed_cas_uses_extension_copy_and_preserves_linked(
             raise PermissionError("Simulated Windows reader file lock")
         return orig_unlink(self, missing_ok=missing_ok)
 
-    monkeypatch.setattr(Path, "unlink", fail_locked_unlink)
-    fs_mod.prepare_host_open_preview_copy(
-        ro_src, ro_cache, resource_id="111111111111", display_name="other.pdf", max_cache_entries=1
-    )
-    monkeypatch.setattr(Path, "unlink", orig_unlink)
+    with monkeypatch.context() as mp_unlink:
+        mp_unlink.setattr(Path, "unlink", fail_locked_unlink)
+        fs_mod.prepare_host_open_preview_copy(
+            ro_src, ro_cache, resource_id="111111111111", display_name="other.pdf", max_cache_entries=1
+        )
     assert locked_copy.exists() and fs_mod._is_readonly_file(locked_copy) is True
 
     # If a preview copy was somehow left writable, re-opening must NOT reuse it
@@ -478,6 +478,7 @@ def test_host_open_managed_cas_uses_extension_copy_and_preserves_linked(
 
     # S2-R3-1 regression: extensionless managed file (e.g. README) also opens via read-only preview copy,
     # never exposing the mutable Vault CAS original directly when reveal_in_folder=False
+    calls_before_readme = len(opened_calls)
     readme_up = owner_client.post(
         "/api/v1/resources/upload",
         files={"file": ("README", b"extensionless readme content", "text/plain")},
@@ -489,7 +490,9 @@ def test_host_open_managed_cas_uses_extension_copy_and_preserves_linked(
         ).status_code
         == 200
     )
+    assert len(opened_calls) == calls_before_readme + 1
     readme_opened_path, _ = opened_calls[-1]
+    assert readme_opened_path.name.endswith("_README")
     assert readme_opened_path.is_relative_to(test_settings.resolved_host_open_cache_dir())
     assert not readme_opened_path.is_relative_to(test_settings.resolved_vault_dir())
     assert fs_mod._is_readonly_file(readme_opened_path) is True

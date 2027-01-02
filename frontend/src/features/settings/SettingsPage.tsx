@@ -1,9 +1,39 @@
 import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, FolderOpen, Gamepad2, KeyRound, Play, Puzzle, Tags, Trash2 } from "lucide-react";
-import { api, ApiError } from "@/lib/api";
+import {
+  AlertTriangle,
+  Bot,
+  Download,
+  FolderOpen,
+  KeyRound,
+  PackagePlus,
+  Play,
+  Puzzle,
+  Tags,
+  Trash2,
+  Upload,
+} from "lucide-react";
+import { api, ApiError, type PluginCategory, type PluginPreflightResult } from "@/lib/api";
 import { Badge, Button, Card, Input } from "@/components/ui/primitives";
 import { SchemaFormRenderer } from "@/plugins/SchemaFormRenderer";
+
+const PLUGIN_CATEGORY_LABELS: Record<PluginCategory, string> = {
+  appearance: "外观",
+  external_library: "外部库",
+  launch_provider: "打开方式",
+  media_adapter: "媒体解析",
+  metadata_scraper: "元数据刮削",
+  automation_hook: "自动化",
+};
+
+const ALL_PLUGIN_CATEGORIES: PluginCategory[] = [
+  "appearance",
+  "external_library",
+  "launch_provider",
+  "media_adapter",
+  "metadata_scraper",
+  "automation_hook",
+];
 
 const ALL_SCOPES = [
   "read:nodes",
@@ -17,6 +47,18 @@ const ALL_SCOPES = [
 export function SettingsPage() {
   const queryClient = useQueryClient();
   const [section, setSection] = useState<"roots" | "tokens" | "llm" | "plugins" | "tags">("roots");
+  const [pluginCategoryFilter, setPluginCategoryFilter] = useState<string>("all");
+
+  // Plugin package management state
+  const [preflight, setPreflight] = useState<PluginPreflightResult | null>(null);
+  const [enableAfterInstall, setEnableAfterInstall] = useState(true);
+  const [pluginMsg, setPluginMsg] = useState<string | null>(null);
+  const [pluginErr, setPluginErr] = useState<string | null>(null);
+  const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(null);
+  const [showScaffoldForm, setShowScaffoldForm] = useState(false);
+  const [scPluginId, setScPluginId] = useState("community.my-plugin");
+  const [scName, setScName] = useState("");
+  const [scCategory, setScCategory] = useState<PluginCategory>("appearance");
 
   // BYOK LLM provider form
   const [editingLlmId, setEditingLlmId] = useState<string | null>(null);
@@ -59,7 +101,7 @@ export function SettingsPage() {
 
   const rootsQuery = useQuery({ queryKey: ["roots"], queryFn: api.listRoots });
   const tokensQuery = useQuery({ queryKey: ["tokens"], queryFn: api.listTokens });
-  const pluginsQuery = useQuery({ queryKey: ["plugins"], queryFn: api.listPlugins });
+  const pluginsQuery = useQuery({ queryKey: ["plugins"], queryFn: () => api.listPlugins() });
   const tagCategoriesQuery = useQuery({
     queryKey: ["tag-categories"],
     queryFn: api.listTagCategories,
@@ -102,32 +144,34 @@ export function SettingsPage() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["roots"] }),
   });
 
-  const scanRootMutation = useMutation({
-    mutationFn: (rootId: string) =>
-      api.runImporter("deerport.builtin.local-media-kit", "local_dir_scanner", {
-        root_id: rootId,
+  const runImporterMutation = useMutation({
+    mutationFn: (args: {
+      pluginId: string;
+      capabilityId: string;
+      capabilityTitle: string;
+      rootId: string;
+    }) =>
+      api.runImporter(args.pluginId, args.capabilityId, {
+        root_id: args.rootId,
       }),
-    onSuccess: (res) => {
-      setScanResult(`扫描完成：新增 ${String(res.scanned_count ?? 0)} 条暂存草稿至收件箱`);
-      queryClient.invalidateQueries({ queryKey: ["nodes"] });
-    },
-  });
-
-  const steamImportMutation = useMutation({
-    mutationFn: (rootId: string) =>
-      api.runImporter("deerport.builtin.steam-local-importer", "steam_library_importer", {
-        root_id: rootId,
-      }),
-    onSuccess: (res) => {
-      setScanResult(
-        `Steam 离线导入完成：新增 ${String(res.created_count ?? 0)} 款游戏草稿，跳过已存在 ${String(
-          res.skipped_existing ?? 0
-        )} 款`
-      );
+    onSuccess: (res, vars) => {
+      const created = Number(res.created_count ?? res.scanned_count ?? 0);
+      const skipped = Number(res.skipped_existing ?? 0);
+      const detail =
+        skipped > 0
+          ? `新增 ${created} 条草稿，跳过已存在 ${skipped} 条`
+          : `新增 ${created} 条暂存草稿至收件箱`;
+      setRootError(null);
+      setScanResult(`${vars.capabilityTitle}完成：${detail}`);
       queryClient.invalidateQueries({ queryKey: ["nodes"] });
       queryClient.invalidateQueries({ queryKey: ["proposals"] });
     },
-    onError: (err) => setRootError(err instanceof ApiError ? err.message : "Steam 导入失败"),
+    onError: (err, vars) => {
+      setScanResult(null);
+      setRootError(
+        err instanceof ApiError ? err.message : `${vars.capabilityTitle}执行失败`
+      );
+    },
   });
 
   const saveLlmMutation = useMutation({
@@ -242,8 +286,122 @@ export function SettingsPage() {
       enabled?: boolean;
       config?: Record<string, unknown>;
     }) => api.updatePlugin(args.pluginId, { enabled: args.enabled, config: args.config }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["plugins"] }),
+    onSuccess: () => {
+      setPluginErr(null);
+      queryClient.invalidateQueries({ queryKey: ["plugins"] });
+      queryClient.invalidateQueries({ queryKey: ["platforms"] });
+      queryClient.invalidateQueries({ queryKey: ["appearance-active"] });
+    },
+    onError: (err) => setPluginErr(err instanceof ApiError ? err.message : "更新插件失败"),
   });
+
+  const inspectPluginMutation = useMutation({
+    mutationFn: (file: File) => api.inspectPluginPackage(file),
+    onMutate: () => {
+      setPreflight(null);
+      setPluginMsg(null);
+      setPluginErr(null);
+    },
+    onSuccess: (res) => {
+      setPreflight(res);
+      setEnableAfterInstall(true);
+    },
+    onError: (err) => setPluginErr(err instanceof ApiError ? err.message : "插件包预检失败"),
+  });
+
+  const installPluginMutation = useMutation({
+    mutationFn: (pf: PluginPreflightResult) =>
+      api.installPluginPackage({
+        staging_id: pf.staging_id,
+        package_sha256: pf.package_sha256,
+        enable_after_install: enableAfterInstall,
+      }),
+    onSuccess: (res) => {
+      setPreflight(null);
+      setPluginErr(null);
+      setPluginMsg(
+        `已${res.operation === "upgrade" ? "覆盖升级" : "安装"}插件「${res.plugin.name}」v${res.plugin.version}`
+      );
+      queryClient.invalidateQueries({ queryKey: ["plugins"] });
+      queryClient.invalidateQueries({ queryKey: ["platforms"] });
+      queryClient.invalidateQueries({ queryKey: ["appearance-active"] });
+    },
+    onError: (err) => setPluginErr(err instanceof ApiError ? err.message : "安装插件失败"),
+  });
+
+  const uninstallPluginMutation = useMutation({
+    mutationFn: (pluginId: string) => api.uninstallPlugin(pluginId),
+    onSuccess: (res) => {
+      setConfirmUninstallId(null);
+      setPluginErr(null);
+      setPluginMsg(`已将插件 ${res.uninstalled_plugin_id} 安全移入回收站`);
+      queryClient.invalidateQueries({ queryKey: ["plugins"] });
+      queryClient.invalidateQueries({ queryKey: ["platforms"] });
+      queryClient.invalidateQueries({ queryKey: ["appearance-active"] });
+    },
+    onError: (err) => setPluginErr(err instanceof ApiError ? err.message : "移除插件失败"),
+  });
+
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportPlugin = async (pluginId: string) => {
+    setPluginMsg(null);
+    setPluginErr(null);
+    try {
+      const { blob, filename } = await api.exportPluginBlob(pluginId);
+      triggerBlobDownload(blob, filename);
+      setPluginMsg(`已导出插件包 ${filename}`);
+    } catch (err) {
+      setPluginErr(err instanceof ApiError ? err.message : "导出插件包失败");
+    }
+  };
+
+  const handleGenerateScaffold = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!scPluginId.trim() || !scName.trim()) return;
+    setPluginMsg(null);
+    setPluginErr(null);
+    try {
+      const { blob, filename } = await api.scaffoldPluginBlob({
+        plugin_id: scPluginId.trim(),
+        name: scName.trim(),
+        category: scCategory,
+      });
+      triggerBlobDownload(blob, filename);
+      setPluginMsg(`已生成标准骨架包 ${filename}（含 checksums.json）`);
+      setShowScaffoldForm(false);
+    } catch (err) {
+      setPluginErr(err instanceof ApiError ? err.message : "生成骨架包失败");
+    }
+  };
+
+  const allPlugins = pluginsQuery.data?.items ?? [];
+  const activeImporters = allPlugins
+    .filter((pl) => pl.enabled && pl.status === "loaded")
+    .flatMap((pl) =>
+      pl.capabilities
+        .filter((cap) => cap.type === "importer")
+        .map((cap) => ({
+          pluginId: pl.plugin_id,
+          capabilityId: cap.id,
+          title: cap.title || `${pl.name} (${cap.id})`,
+        }))
+    );
+  const filteredPlugins =
+    pluginCategoryFilter === "all"
+      ? allPlugins
+      : allPlugins.filter((pl) =>
+          (pl.categories ?? []).includes(pluginCategoryFilter as PluginCategory)
+        );
 
   const toggleScope = (scope: string) => {
     setSelectedScopes((prev) =>
@@ -343,22 +501,24 @@ export function SettingsPage() {
                   </Badge>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={scanRootMutation.isPending}
-                    onClick={() => scanRootMutation.mutate(root.id)}
-                  >
-                    <Play className="h-3.5 w-3.5" /> 扫描入暂存箱
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={steamImportMutation.isPending}
-                    onClick={() => steamImportMutation.mutate(root.id)}
-                  >
-                    <Gamepad2 className="h-3.5 w-3.5" /> Steam 离线导入
-                  </Button>
+                  {activeImporters.map((imp) => (
+                    <Button
+                      key={`${imp.pluginId}:${imp.capabilityId}`}
+                      size="sm"
+                      variant="outline"
+                      disabled={runImporterMutation.isPending}
+                      onClick={() =>
+                        runImporterMutation.mutate({
+                          pluginId: imp.pluginId,
+                          capabilityId: imp.capabilityId,
+                          capabilityTitle: imp.title,
+                          rootId: root.id,
+                        })
+                      }
+                    >
+                      <Play className="h-3.5 w-3.5" /> {imp.title}
+                    </Button>
+                  ))}
                   <Button
                     size="sm"
                     variant="ghost"
@@ -607,45 +767,285 @@ export function SettingsPage() {
 
       {section === "plugins" && (
         <div className="space-y-4">
-          {(pluginsQuery.data?.items ?? []).map((pl) => (
-            <Card key={pl.plugin_id} className="p-4 space-y-3">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-sm font-semibold text-slate-900">{pl.name}</h3>
-                    <Badge tone={pl.status === "loaded" ? "emerald" : "amber"}>
-                      {pl.status}
-                    </Badge>
-                    <Badge tone="slate">v{pl.version}</Badge>
-                    <Badge tone="indigo">{pl.runtime}</Badge>
-                  </div>
-                  <p className="text-xs text-slate-500">{pl.description}</p>
-                </div>
+          <Card className="p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">插件包导入、导出与骨架生成</h2>
+                <p className="text-[11px] text-slate-500">
+                  支持标准 <code>.dpplugin</code> / <code>.zip</code> 归档（强制 <code>checksums.json</code> 校验与不可变暂存预检）。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer">
+                  <Upload className="h-3.5 w-3.5" />
+                  {inspectPluginMutation.isPending ? "预检中..." : "导入插件包 (.dpplugin)"}
+                  <input
+                    type="file"
+                    accept=".dpplugin,.zip"
+                    aria-label="导入插件包"
+                    className="hidden"
+                    disabled={inspectPluginMutation.isPending || installPluginMutation.isPending}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) inspectPluginMutation.mutate(f);
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
                 <Button
                   size="sm"
-                  variant={pl.enabled ? "outline" : "primary"}
-                  onClick={() =>
-                    updatePluginMutation.mutate({
-                      pluginId: pl.plugin_id,
-                      enabled: !pl.enabled,
-                    })
-                  }
+                  variant="outline"
+                  onClick={() => setShowScaffoldForm((v) => !v)}
                 >
-                  {pl.enabled ? "停用" : "启用"}
+                  <PackagePlus className="h-3.5 w-3.5" /> 生成插件骨架
                 </Button>
               </div>
-              <div className="border-t border-slate-100 pt-3">
-                <SchemaFormRenderer
-                  schema={pl.config_schema}
-                  value={pl.config}
-                  saving={updatePluginMutation.isPending}
-                  onSubmit={(cfg) =>
-                    updatePluginMutation.mutate({ pluginId: pl.plugin_id, config: cfg })
-                  }
+            </div>
+
+            {showScaffoldForm && (
+              <form
+                onSubmit={handleGenerateScaffold}
+                className="grid gap-2 sm:grid-cols-4 border-t border-slate-100 pt-3"
+              >
+                <Input
+                  placeholder="plugin_id，如 community.my-theme"
+                  value={scPluginId}
+                  onChange={(e) => setScPluginId(e.target.value)}
                 />
+                <Input
+                  placeholder="插件名称，如 暗夜星空主题"
+                  value={scName}
+                  onChange={(e) => setScName(e.target.value)}
+                />
+                <select
+                  aria-label="骨架分类"
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
+                  value={scCategory}
+                  onChange={(e) => setScCategory(e.target.value as PluginCategory)}
+                >
+                  {ALL_PLUGIN_CATEGORIES.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {PLUGIN_CATEGORY_LABELS[cat]}
+                    </option>
+                  ))}
+                </select>
+                <Button type="submit" size="sm">
+                  下载 .dpplugin 骨架
+                </Button>
+              </form>
+            )}
+
+            {pluginMsg && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700">
+                {pluginMsg}
               </div>
+            )}
+            {pluginErr && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                {pluginErr}
+              </div>
+            )}
+
+            {preflight && (
+              <div
+                className="rounded-lg border border-indigo-200 bg-indigo-50/50 p-3.5 space-y-2.5"
+                role="region"
+                aria-label="插件预检确认"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-slate-900">
+                      {preflight.name} ({preflight.plugin_id})
+                    </span>
+                    <Badge tone="indigo">v{preflight.version}</Badge>
+                    <Badge tone={preflight.operation === "upgrade" ? "amber" : "emerald"}>
+                      {preflight.operation === "upgrade"
+                        ? `覆盖升级 (v${preflight.existing_version ?? "?"} -> v${preflight.version})`
+                        : "全新安装"}
+                    </Badge>
+                    <Badge tone="slate">
+                      {preflight.runtime === "declarative" ? "纯声明式" : "宿主机 Python 扩展"}
+                    </Badge>
+                  </div>
+                  <code className="text-[11px] text-slate-600 break-all">
+                    SHA-256: {preflight.package_sha256}
+                  </code>
+                </div>
+
+                {preflight.contains_executable_code && (
+                  <div className="flex items-start gap-2 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-rose-600" />
+                    <div>
+                      <p className="font-semibold">高危权限警示：宿主机原生 Python 进程权限</p>
+                      <p>
+                        {preflight.host_privilege_warning ||
+                          "该插件包含 Python 代码，批准启用后将以 DeerPort 宿主机同进程权限运行，请仅安装完全信任来源的插件包。"}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                  <div>
+                    文件数：{preflight.file_count} · 声明权限：
+                    {preflight.permissions.length > 0 ? preflight.permissions.join(", ") : "无"}
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={enableAfterInstall}
+                      onChange={(e) => setEnableAfterInstall(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-indigo-600"
+                    />
+                    安装后立即启用
+                  </label>
+                </div>
+
+                <div className="flex justify-end gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setPreflight(null)}
+                    disabled={installPluginMutation.isPending}
+                  >
+                    取消
+                  </Button>
+                  <Button
+                    size="sm"
+                    onClick={() => installPluginMutation.mutate(preflight)}
+                    disabled={installPluginMutation.isPending}
+                  >
+                    {installPluginMutation.isPending ? "安装中..." : "确认安装"}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </Card>
+
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="插件分类筛选">
+            <button
+              type="button"
+              onClick={() => setPluginCategoryFilter("all")}
+              aria-pressed={pluginCategoryFilter === "all"}
+              className={`rounded-full px-3 py-1 text-xs cursor-pointer transition ${
+                pluginCategoryFilter === "all"
+                  ? "bg-slate-900 text-white"
+                  : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+              }`}
+            >
+              全部分类 ({allPlugins.length})
+            </button>
+            {ALL_PLUGIN_CATEGORIES.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setPluginCategoryFilter(cat)}
+                aria-pressed={pluginCategoryFilter === cat}
+                className={`rounded-full px-3 py-1 text-xs cursor-pointer transition ${
+                  pluginCategoryFilter === cat
+                    ? "bg-indigo-600 text-white"
+                    : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                }`}
+              >
+                {PLUGIN_CATEGORY_LABELS[cat]}
+              </button>
+            ))}
+          </div>
+
+          {filteredPlugins.length === 0 ? (
+            <Card className="p-6 text-center text-xs text-slate-500">
+              当前分类下暂无已安装插件。
             </Card>
-          ))}
+          ) : (
+            filteredPlugins.map((pl) => (
+              <Card key={pl.plugin_id} className="p-4 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-semibold text-slate-900">{pl.name}</h3>
+                      <Badge tone={pl.status === "loaded" ? "emerald" : "amber"}>
+                        {pl.status}
+                      </Badge>
+                      <Badge tone="slate">v{pl.version}</Badge>
+                      <Badge tone="indigo">
+                        {pl.runtime === "declarative" ? "纯声明式" : pl.runtime}
+                      </Badge>
+                      <Badge tone="slate">{pl.builtin ? "内置" : "用户安装"}</Badge>
+                      {(pl.categories ?? []).map((cat) => (
+                        <Badge key={cat} tone="indigo">
+                          {PLUGIN_CATEGORY_LABELS[cat] ?? cat}
+                        </Badge>
+                      ))}
+                    </div>
+                    <p className="text-xs text-slate-500">{pl.description}</p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => handleExportPlugin(pl.plugin_id)}
+                      title="导出标准 .dpplugin 归档"
+                    >
+                      <Download className="h-3.5 w-3.5" /> 导出
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={pl.enabled ? "outline" : "primary"}
+                      onClick={() =>
+                        updatePluginMutation.mutate({
+                          pluginId: pl.plugin_id,
+                          enabled: !pl.enabled,
+                        })
+                      }
+                    >
+                      {pl.enabled ? "停用" : "启用"}
+                    </Button>
+                    {!pl.builtin && (
+                      confirmUninstallId === pl.plugin_id ? (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            disabled={uninstallPluginMutation.isPending}
+                            onClick={() => uninstallPluginMutation.mutate(pl.plugin_id)}
+                          >
+                            确认移入回收站
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => setConfirmUninstallId(null)}
+                          >
+                            取消
+                          </Button>
+                        </>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="text-rose-600"
+                          aria-label={`移除插件 ${pl.name}`}
+                          onClick={() => setConfirmUninstallId(pl.plugin_id)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      )
+                    )}
+                  </div>
+                </div>
+                <div className="border-t border-slate-100 pt-3">
+                  <SchemaFormRenderer
+                    schema={pl.config_schema}
+                    value={pl.config}
+                    saving={updatePluginMutation.isPending}
+                    onSubmit={(cfg) =>
+                      updatePluginMutation.mutate({ pluginId: pl.plugin_id, config: cfg })
+                    }
+                  />
+                </div>
+              </Card>
+            ))
+          )}
         </div>
       )}
 

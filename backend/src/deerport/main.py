@@ -50,6 +50,8 @@ def build_container(settings: Settings | None = None) -> AppContainer:
         proposal_service=proposal_service,
         event_bus=event_bus,
     )
+    node_service.plugin_kernel = plugin_kernel
+    proposal_service.plugin_kernel = plugin_kernel
     plugin_kernel.discover_and_load_all()
 
     tool_registry = ToolRegistry(
@@ -57,6 +59,7 @@ def build_container(settings: Settings | None = None) -> AppContainer:
         node_service=node_service,
         proposal_service=proposal_service,
         storage_service=storage_service,
+        plugin_kernel=plugin_kernel,
     )
     llm_router = LlmRouterService(cfg)
     copilot_service = CopilotService(

@@ -4,6 +4,11 @@
   "version": "0.1.0",
   "api_version": "2.0",
   "description": "内置参考插件：扫描白名单本地目录生成暂存节点，并在资源入库后提取基础媒体元信息与缩略图。",
+  "categories": [
+    "external_library",
+    "media_adapter",
+    "automation_hook"
+  ],
   "runtime": "python_inproc",
   "entrypoint": "plugin:register",
   "capabilities": [

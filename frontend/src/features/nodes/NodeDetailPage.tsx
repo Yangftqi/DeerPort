@@ -18,12 +18,12 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { api, ApiError, type FieldSchemaSpec, type ResourceItem } from "@/lib/api";
+import { api, ApiError, type FieldSchemaSpec, type LaunchTargetItem, type ResourceItem } from "@/lib/api";
 import {
-  buildSteamLaunchUri,
   getSafeExternalHttpUrl,
   isExecutableResource,
   parseExternalRef,
+  resolvePlatformLaunch,
 } from "@/lib/externalLinks";
 import { formatBytes } from "@/lib/utils";
 import { Badge, Button, Card, Input, Textarea } from "@/components/ui/primitives";
@@ -68,6 +68,10 @@ export function NodeDetailPage() {
   // Executable launch confirmation modal
   const [execConfirmTarget, setExecConfirmTarget] = useState<ResourceItem | null>(null);
 
+  // Custom external URI launch target form
+  const [newLtLabel, setNewLtLabel] = useState("");
+  const [newLtUri, setNewLtUri] = useState("");
+
   // String list draft inputs keyed by field name
   const [listItemDrafts, setListItemDrafts] = useState<Record<string, string>>({});
 
@@ -101,6 +105,11 @@ export function NodeDetailPage() {
     queryFn: api.listSchemas,
   });
 
+  const platformsQuery = useQuery({
+    queryKey: ["platforms"],
+    queryFn: api.listPlatforms,
+  });
+
   const allNodesQuery = useQuery({
     queryKey: ["nodes-picker"],
     queryFn: () => api.listNodes({ lifecycle_state: "all", page_size: 100 }),
@@ -120,6 +129,8 @@ export function NodeDetailPage() {
     setPropsDraft(node.properties || {});
     if (switchedNode) {
       setIsDirty(false);
+      setNewLtLabel("");
+      setNewLtUri("");
     }
   }, [node, isDirty]);
 
@@ -224,6 +235,49 @@ export function NodeDetailPage() {
       queryClient.invalidateQueries({ queryKey: ["nodes"] });
       navigate("/");
     },
+  });
+
+  const createLaunchTargetMutation = useMutation({
+    mutationFn: (body: Parameters<typeof api.createLaunchTarget>[1]) =>
+      api.createLaunchTarget(nodeId, body),
+    onSuccess: (_data, vars) => {
+      if (vars.target_type === "external_uri") {
+        setNewLtLabel("");
+        setNewLtUri("");
+      }
+      setErrorMsg(null);
+      setStatusMsg("启动目标已更新");
+      queryClient.invalidateQueries({ queryKey: ["node", nodeId] });
+      queryClient.invalidateQueries({ queryKey: ["nodes"] });
+    },
+    onError: (err) => setErrorMsg(err instanceof ApiError ? err.message : "设置启动目标失败"),
+  });
+
+  const setDefaultLaunchMutation = useMutation({
+    mutationFn: (args: { targetId?: string | null; clear?: boolean }) =>
+      api.updateNode(
+        nodeId,
+        args.clear
+          ? { clear_default_launch_target: true }
+          : { default_launch_target_id: args.targetId ?? null }
+      ),
+    onSuccess: () => {
+      setErrorMsg(null);
+      setStatusMsg("默认启动项已更新");
+      queryClient.invalidateQueries({ queryKey: ["node", nodeId] });
+      queryClient.invalidateQueries({ queryKey: ["nodes"] });
+    },
+    onError: (err) => setErrorMsg(err instanceof ApiError ? err.message : "切换默认启动项失败"),
+  });
+
+  const deleteLaunchTargetMutation = useMutation({
+    mutationFn: (targetId: string) => api.deleteLaunchTarget(nodeId, targetId),
+    onSuccess: () => {
+      setErrorMsg(null);
+      queryClient.invalidateQueries({ queryKey: ["node", nodeId] });
+      queryClient.invalidateQueries({ queryKey: ["nodes"] });
+    },
+    onError: (err) => setErrorMsg(err instanceof ApiError ? err.message : "删除启动目标失败"),
   });
 
   const openDeletePreview = async (res: ResourceItem) => {
@@ -489,9 +543,28 @@ export function NodeDetailPage() {
     return null;
   };
 
+  const handleSetResourceAsDefaultLauncher = (res: ResourceItem) => {
+    const existing = (node?.launch_targets ?? []).find(
+      (lt) => lt.target_type === "linked_executable" && lt.resource_id === res.id && lt.id
+    );
+    if (existing?.id) {
+      setDefaultLaunchMutation.mutate({ targetId: existing.id });
+    } else {
+      createLaunchTargetMutation.mutate({
+        target_type: "linked_executable",
+        label: res.display_name,
+        resource_id: res.id,
+        set_as_default: true,
+      });
+    }
+  };
+
   const extRef = parseExternalRef(propsDraft);
-  const steamLaunchUri = buildSteamLaunchUri(extRef);
-  const safeStoreUrl = getSafeExternalHttpUrl(extRef);
+  const platforms = platformsQuery.data?.items ?? [];
+  const effectiveDefaultLaunch: LaunchTargetItem | null | undefined = node.default_launch_target;
+  const fallbackPlatformLaunch =
+    effectiveDefaultLaunch === undefined ? resolvePlatformLaunch(extRef, platforms) : null;
+  const safeStoreUrl = getSafeExternalHttpUrl(extRef, platforms);
 
   return (
     <div className="space-y-5">
@@ -567,14 +640,54 @@ export function NodeDetailPage() {
                   </select>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {steamLaunchUri && (
+                  {effectiveDefaultLaunch ? (
+                    !effectiveDefaultLaunch.available ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled
+                        title={effectiveDefaultLaunch.unavailable_reason ?? "当前默认启动项不可用"}
+                      >
+                        <Play className="h-3.5 w-3.5" /> {effectiveDefaultLaunch.label}（不可用）
+                      </Button>
+                    ) : effectiveDefaultLaunch.target_type === "external_uri" &&
+                      effectiveDefaultLaunch.uri ? (
+                      <a
+                        href={effectiveDefaultLaunch.uri}
+                        title={effectiveDefaultLaunch.label}
+                        className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-700"
+                      >
+                        <Play className="h-3.5 w-3.5" /> {effectiveDefaultLaunch.label}
+                      </a>
+                    ) : effectiveDefaultLaunch.target_type === "linked_executable" &&
+                      effectiveDefaultLaunch.resource_id ? (
+                      <Button
+                        size="sm"
+                        disabled={!hostOpenAvailable}
+                        title={
+                          hostOpenAvailable
+                            ? `启动: ${effectiveDefaultLaunch.label}`
+                            : "仅限宿主机本机启动"
+                        }
+                        onClick={() => {
+                          const targetRes = node.resources.find(
+                            (r) => r.id === effectiveDefaultLaunch.resource_id
+                          );
+                          if (targetRes) setExecConfirmTarget(targetRes);
+                        }}
+                      >
+                        <Play className="h-3.5 w-3.5" /> 启动: {effectiveDefaultLaunch.label}
+                      </Button>
+                    ) : null
+                  ) : fallbackPlatformLaunch ? (
                     <a
-                      href={steamLaunchUri}
+                      href={fallbackPlatformLaunch.uri}
+                      title={fallbackPlatformLaunch.label}
                       className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-700"
                     >
-                      <Play className="h-3.5 w-3.5" /> Steam 启动
+                      <Play className="h-3.5 w-3.5" /> {fallbackPlatformLaunch.label}
                     </a>
-                  )}
+                  ) : null}
                   {safeStoreUrl && (
                     <a
                       href={safeStoreUrl}
@@ -786,6 +899,28 @@ export function NodeDetailPage() {
                           >
                             <Download className="h-3 w-3" /> 下载
                           </a>
+                          {res.storage_mode === "linked" && isExe && (
+                            <Button
+                              size="sm"
+                              variant={
+                                effectiveDefaultLaunch?.target_type === "linked_executable" &&
+                                effectiveDefaultLaunch.resource_id === res.id
+                                  ? "primary"
+                                  : "outline"
+                              }
+                              disabled={
+                                createLaunchTargetMutation.isPending ||
+                                setDefaultLaunchMutation.isPending
+                              }
+                              onClick={() => handleSetResourceAsDefaultLauncher(res)}
+                            >
+                              <Play className="h-3 w-3" />
+                              {effectiveDefaultLaunch?.target_type === "linked_executable" &&
+                              effectiveDefaultLaunch.resource_id === res.id
+                                ? "默认启动"
+                                : "设为默认启动"}
+                            </Button>
+                          )}
                           {hostOpenAvailable &&
                             (canDirectHostOpen ? (
                               <Button
@@ -857,8 +992,113 @@ export function NodeDetailPage() {
           </Card>
         </div>
 
-        {/* Side Column: Tag Ratings, Dynamic Properties, Bidirectional Links */}
+        {/* Side Column: Launch Targets, Tag Ratings, Dynamic Properties, Bidirectional Links */}
         <div className="space-y-4">
+          <Card className="p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-slate-900">默认启动项与启动目标</h2>
+              {node.default_launch_target_id && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={setDefaultLaunchMutation.isPending}
+                  onClick={() => setDefaultLaunchMutation.mutate({ clear: true })}
+                >
+                  恢复默认回退
+                </Button>
+              )}
+            </div>
+            {(node.launch_targets ?? []).length === 0 ? (
+              <p className="text-xs text-slate-500">
+                暂未配置自定义启动项。在左侧为本地 `.exe` / 第三方启动器点击「设为默认启动」，或下方添加协议/网页入口。
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {(node.launch_targets ?? []).map((lt) => (
+                  <div
+                    key={lt.id ?? lt.label}
+                    className="rounded-lg border border-slate-200 p-2.5 text-xs space-y-1 bg-slate-50/50"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span className="font-medium text-slate-900 truncate">{lt.label}</span>
+                        {lt.is_default && <Badge tone="indigo">默认</Badge>}
+                        {!lt.available && <Badge tone="rose">不可用</Badge>}
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {lt.id && !lt.is_default && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={setDefaultLaunchMutation.isPending}
+                            onClick={() => setDefaultLaunchMutation.mutate({ targetId: lt.id })}
+                          >
+                            设为默认
+                          </Button>
+                        )}
+                        {lt.id && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="text-rose-600"
+                            disabled={deleteLaunchTargetMutation.isPending}
+                            onClick={() => deleteLaunchTargetMutation.mutate(lt.id!)}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-slate-500 break-all">
+                      {lt.target_type === "linked_executable"
+                        ? lt.normalized_rel_path ?? lt.display_name
+                        : lt.uri}
+                    </p>
+                    {!lt.available && lt.unavailable_reason && (
+                      <p className="text-[11px] text-rose-600">{lt.unavailable_reason}</p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!newLtLabel.trim() || !newLtUri.trim()) return;
+                createLaunchTargetMutation.mutate({
+                  target_type: "external_uri",
+                  label: newLtLabel.trim(),
+                  uri: newLtUri.trim(),
+                  set_as_default: true,
+                });
+              }}
+              className="space-y-1.5 border-t border-slate-100 pt-2.5"
+            >
+              <Input
+                className="text-xs"
+                placeholder="自定义入口名称，如：官网 / 平台启动"
+                value={newLtLabel}
+                onChange={(e) => setNewLtLabel(e.target.value)}
+              />
+              <div className="flex gap-1.5">
+                <Input
+                  className="text-xs"
+                  placeholder="https://... 或已启用平台协议 URI"
+                  value={newLtUri}
+                  onChange={(e) => setNewLtUri(e.target.value)}
+                />
+                <Button
+                  type="submit"
+                  size="sm"
+                  variant="outline"
+                  disabled={createLaunchTargetMutation.isPending}
+                >
+                  添加
+                </Button>
+              </div>
+            </form>
+          </Card>
+
           <TagRatingPanel
             nodeId={node.id}
             tags={node.tags}

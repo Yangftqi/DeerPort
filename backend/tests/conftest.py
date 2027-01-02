@@ -11,6 +11,19 @@ from deerport.config import Settings
 from deerport.main import create_app
 
 
+@pytest.fixture(autouse=True)
+def _forbid_real_host_open_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent any test from accidentally invoking real OS shell open / os.startfile."""
+
+    def _guard(*_args, **_kwargs):
+        raise AssertionError(
+            "Real open_path_on_host / os.startfile was called during pytest without mocking!"
+        )
+
+    monkeypatch.setattr("deerport.infra.filesystem.open_path_on_host", _guard)
+    monkeypatch.setattr("deerport.services.storage_service.open_path_on_host", _guard)
+
+
 @pytest.fixture()
 def test_settings(tmp_path: Path) -> Settings:
     return Settings(

@@ -85,6 +85,15 @@ class PluginConfig(Base):
     config_json: Mapped[dict[str, Any]] = mapped_column(
         JSON, default=dict, nullable=False
     )
+    source_type: Mapped[str] = mapped_column(
+        String(32), default="builtin", server_default="builtin", nullable=False
+    )  # builtin | user_installed
+    installed_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    package_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    installed_content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    installed_at_utc: Mapped[dt.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     updated_at_utc: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
     )
@@ -171,6 +180,17 @@ class Node(Base):
         nullable=True,
         index=True,
     )
+    default_launch_target_id: Mapped[str | None] = mapped_column(
+        String(32),
+        ForeignKey(
+            "node_launch_targets.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_nodes_default_launch_target_id",
+        ),
+        nullable=True,
+        index=True,
+    )
     created_at_utc: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )
@@ -187,6 +207,38 @@ class Node(Base):
     )
     icon_resource: Mapped[Resource | None] = relationship(
         "Resource", foreign_keys=[icon_resource_id]
+    )
+
+
+class NodeLaunchTarget(Base):
+    __tablename__ = "node_launch_targets"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    node_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("nodes.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    target_type: Mapped[str] = mapped_column(
+        String(24), nullable=False
+    )  # linked_executable | external_uri
+    label: Mapped[str] = mapped_column(String(120), nullable=False)
+    resource_id: Mapped[str | None] = mapped_column(
+        String(32),
+        ForeignKey("resources.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    uri: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    platform_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    provider_plugin_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at_utc: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    updated_at_utc: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
     )
 
 

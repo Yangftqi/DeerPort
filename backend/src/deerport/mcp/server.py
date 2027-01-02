@@ -27,6 +27,9 @@ _READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 _WRITE_SAFE = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, open_world_hint=False
 )
+_WRITE_OPEN_WORLD = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, open_world_hint=True
+)
 
 
 def _fail(code: str, message: str, details: dict[str, Any] | None = None) -> NoReturn:
@@ -279,6 +282,35 @@ def build_mcp_server(registry: ToolRegistry) -> MCPServer:
         except AppError as exc:
             _fail(exc.code, exc.message, exc.details)
 
+    @server.tool(title="Read Local Text Preview (Whitelisted)", annotations=_READ_ONLY)
+    def read_local_text_preview(
+        root_id: Annotated[str, Field(min_length=1, description="Whitelisted LibraryRoot ID")],
+        rel_path: Annotated[
+            str, Field(min_length=1, max_length=1024, description="Relative text file path")
+        ],
+        max_bytes: Annotated[
+            int,
+            Field(strict=True, ge=1, le=16384, description="Maximum bytes to read (1..16384)"),
+        ] = 16384,
+        encoding: Annotated[
+            str | None,
+            Field(
+                description="Optional explicit encoding override (utf-8, cp932, gb18030, utf-16, etc.)"
+            ),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Safely read and sanitize a small clue text file (.url, README.txt, .nfo, .json, etc.) under a Library Root."""
+        try:
+            return registry.read_local_text_preview(
+                _resolve_principal(),
+                root_id=root_id,
+                rel_path=rel_path,
+                max_bytes=max_bytes,
+                encoding=encoding,
+            )
+        except AppError as exc:
+            _fail(exc.code, exc.message, exc.details)
+
     @server.tool(title="Link Local Whitelisted File to Node", annotations=_WRITE_SAFE)
     def link_local_file(
         root_id: Annotated[str, Field(min_length=1, description="Whitelisted LibraryRoot ID")],
@@ -290,6 +322,16 @@ def build_mcp_server(registry: ToolRegistry) -> MCPServer:
                 description="Resource role: primary, attachment, cover_landscape, cover_portrait, icon, gallery"
             ),
         ] = "primary",
+        auto_bind_visual: Annotated[
+            bool,
+            Field(
+                description="Auto-bind matching cover/icon slot when role is cover_landscape/cover_portrait/icon"
+            ),
+        ] = True,
+        overwrite_visual: Annotated[
+            bool,
+            Field(description="Overwrite an already occupied visual slot when auto_bind_visual is true"),
+        ] = False,
         rationale: Annotated[str, Field(description="Reason for attaching this file")] = "",
         direct_write: Annotated[
             bool,
@@ -304,6 +346,8 @@ def build_mcp_server(registry: ToolRegistry) -> MCPServer:
                 rel_path=rel_path,
                 node_id=node_id,
                 role=role,
+                auto_bind_visual=auto_bind_visual,
+                overwrite_visual=overwrite_visual,
                 rationale=rationale,
                 direct_write=direct_write,
             )
@@ -344,6 +388,196 @@ def build_mcp_server(registry: ToolRegistry) -> MCPServer:
                 clear_icon=clear_icon,
                 rationale=rationale,
                 direct_write=direct_write,
+            )
+        except AppError as exc:
+            _fail(exc.code, exc.message, exc.details)
+
+    @server.tool(title="Import Remote Raster Image into Local Vault", annotations=_WRITE_OPEN_WORLD)
+    def import_remote_image(
+        url: Annotated[str, Field(min_length=1, max_length=2048, description="Public HTTP/HTTPS image URL")],
+        node_id: Annotated[str | None, Field(description="Optional target node ID")] = None,
+        visual_slot: Annotated[
+            str,
+            Field(description="cover_landscape, cover_portrait, icon, gallery, or attachment"),
+        ] = "attachment",
+        display_name: Annotated[str | None, Field(max_length=160, description="Optional filename")] = None,
+        auto_bind_visual: Annotated[bool, Field(description="Auto-bind visual slot when applicable")] = True,
+        overwrite_visual: Annotated[bool, Field(description="Overwrite existing occupied visual slot")] = False,
+        rationale: Annotated[str, Field(description="Source and image selection rationale")] = "",
+        direct_write: Annotated[
+            bool,
+            Field(description="Set true only if token has write:direct; active nodes default to Proposal"),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Safely fetch a public HTTP/HTTPS raster image (anti-SSRF, Pillow-verified, SHA-256 deduped) into Vault."""
+        try:
+            return registry.import_remote_image(
+                _resolve_principal(),
+                url=url,
+                node_id=node_id,
+                visual_slot=visual_slot,
+                display_name=display_name,
+                auto_bind_visual=auto_bind_visual,
+                overwrite_visual=overwrite_visual,
+                rationale=rationale,
+                direct_write=direct_write,
+            )
+        except AppError as exc:
+            _fail(exc.code, exc.message, exc.details)
+
+    @server.tool(title="Upload Base64 Raster Image into Local Vault", annotations=_WRITE_SAFE)
+    def upload_managed_image(
+        image_base64: Annotated[str, Field(min_length=1, description="Base64-encoded raster image")],
+        filename: Annotated[str, Field(min_length=1, max_length=160)] = "uploaded_image.png",
+        node_id: Annotated[str | None, Field(description="Optional target node ID")] = None,
+        visual_slot: Annotated[
+            str,
+            Field(description="cover_landscape, cover_portrait, icon, gallery, or attachment"),
+        ] = "attachment",
+        auto_bind_visual: Annotated[bool, Field(description="Auto-bind visual slot when applicable")] = True,
+        overwrite_visual: Annotated[bool, Field(description="Overwrite existing occupied visual slot")] = False,
+        rationale: Annotated[str, Field(description="Selection rationale")] = "",
+        direct_write: Annotated[
+            bool,
+            Field(description="Set true only if token has write:direct; active nodes default to Proposal"),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Validate and store a Base64-encoded raster image into local Vault."""
+        try:
+            return registry.upload_managed_image(
+                _resolve_principal(),
+                image_base64=image_base64,
+                filename=filename,
+                node_id=node_id,
+                visual_slot=visual_slot,
+                auto_bind_visual=auto_bind_visual,
+                overwrite_visual=overwrite_visual,
+                rationale=rationale,
+                direct_write=direct_write,
+            )
+        except AppError as exc:
+            _fail(exc.code, exc.message, exc.details)
+
+    @server.tool(title="Extract Static Icon from Local .exe/.ico to Vault", annotations=_WRITE_SAFE)
+    def extract_local_executable_icon(
+        root_id: Annotated[str, Field(min_length=1, description="Whitelisted LibraryRoot ID")],
+        rel_path: Annotated[str, Field(min_length=1, max_length=1024, description="Relative .exe/.ico path")],
+        node_id: Annotated[str | None, Field(description="Optional target node ID")] = None,
+        auto_bind_visual: Annotated[bool, Field(description="Auto-bind icon slot on node")] = True,
+        overwrite_visual: Annotated[bool, Field(description="Overwrite existing icon slot")] = False,
+        rationale: Annotated[str, Field(description="Reason for extracting icon")] = "",
+        direct_write: Annotated[
+            bool,
+            Field(description="Set true only if token has write:direct; active nodes default to Proposal"),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Pure-static extraction of highest-resolution icon from local .exe/.ico into Vault PNG (never executes binary)."""
+        try:
+            return registry.extract_local_executable_icon(
+                _resolve_principal(),
+                root_id=root_id,
+                rel_path=rel_path,
+                node_id=node_id,
+                auto_bind_visual=auto_bind_visual,
+                overwrite_visual=overwrite_visual,
+                rationale=rationale,
+                direct_write=direct_write,
+            )
+        except AppError as exc:
+            _fail(exc.code, exc.message, exc.details)
+
+    @server.tool(title="List Installed Plugins", annotations=_READ_ONLY)
+    def list_plugins(
+        category: Annotated[
+            str | None,
+            Field(
+                description="Optional category filter: appearance, external_library, launch_provider, media_adapter, metadata_scraper, automation_hook"
+            ),
+        ] = None,
+    ) -> dict[str, Any]:
+        """List installed DeerPort plugins metadata (never returns host absolute disk paths)."""
+        try:
+            return registry.list_plugins(_resolve_principal(), category=category)
+        except AppError as exc:
+            _fail(exc.code, exc.message, exc.details)
+
+    @server.tool(title="Scaffold .dpplugin Package in Immutable Staging", annotations=_WRITE_SAFE)
+    def scaffold_plugin_package(
+        plugin_id: Annotated[str, Field(min_length=3, max_length=121)],
+        name: Annotated[str, Field(min_length=1, max_length=160)],
+        category: Annotated[
+            str,
+            Field(
+                description="appearance, external_library, launch_provider, media_adapter, metadata_scraper, or automation_hook"
+            ),
+        ],
+        description: Annotated[str, Field(max_length=500)] = "",
+        version: Annotated[str, Field(min_length=1, max_length=32)] = "0.1.0",
+    ) -> dict[str, Any]:
+        """Generate a valid .dpplugin scaffold stored strictly in immutable host staging (never installs or executes)."""
+        try:
+            return registry.scaffold_plugin_package(
+                _resolve_principal(),
+                plugin_id=plugin_id,
+                name=name,
+                category=category,  # type: ignore[arg-type]
+                description=description,
+                version=version,
+            )
+        except AppError as exc:
+            _fail(exc.code, exc.message, exc.details)
+
+    @server.tool(title="Export Plugin Package to Immutable Staging", annotations=_WRITE_SAFE)
+    def export_plugin_package(
+        plugin_id: Annotated[str | None, Field(description="Installed plugin_id to export")] = None,
+        root_id: Annotated[str | None, Field(description="Whitelisted LibraryRoot ID containing plugin source")] = None,
+        rel_path: Annotated[str | None, Field(description="Relative plugin source directory under root_id")] = None,
+    ) -> dict[str, Any]:
+        """Package an installed plugin or whitelisted source directory into a standard .dpplugin in immutable staging."""
+        try:
+            return registry.export_plugin_package(
+                _resolve_principal(),
+                plugin_id=plugin_id,
+                root_id=root_id,
+                rel_path=rel_path,
+            )
+        except AppError as exc:
+            _fail(exc.code, exc.message, exc.details)
+
+    @server.tool(title="Propose Installing or Upgrading a Plugin", annotations=_WRITE_SAFE)
+    def propose_install_plugin(
+        staging_id: Annotated[str | None, Field(description="Existing immutable staging_id")] = None,
+        root_id: Annotated[str | None, Field(description="Whitelisted LibraryRoot ID containing .dpplugin")] = None,
+        rel_path: Annotated[str | None, Field(description="Relative path to .dpplugin/.zip under root_id")] = None,
+        enable_after_install: Annotated[bool, Field(description="Enable plugin once owner approves")] = True,
+        rationale: Annotated[str, Field(description="Reason for installing/upgrading this plugin")] = "",
+    ) -> dict[str, Any]:
+        """Submit a high-risk install_plugin Proposal bound to immutable staging (requires human Web owner approval)."""
+        try:
+            return registry.propose_install_plugin(
+                _resolve_principal(),
+                staging_id=staging_id,
+                root_id=root_id,
+                rel_path=rel_path,
+                enable_after_install=enable_after_install,
+                rationale=rationale,
+            )
+        except AppError as exc:
+            _fail(exc.code, exc.message, exc.details)
+
+    @server.tool(title="Propose Enabling or Disabling a Plugin", annotations=_WRITE_SAFE)
+    def propose_toggle_plugin(
+        plugin_id: Annotated[str, Field(min_length=3, max_length=121)],
+        enabled: Annotated[bool, Field(description="Desired enabled state")],
+        rationale: Annotated[str, Field(description="Reason for toggling this plugin")] = "",
+    ) -> dict[str, Any]:
+        """Submit a toggle_plugin Proposal bound to exact installed version and content SHA-256."""
+        try:
+            return registry.propose_toggle_plugin(
+                _resolve_principal(),
+                plugin_id=plugin_id,
+                enabled=enabled,
+                rationale=rationale,
             )
         except AppError as exc:
             _fail(exc.code, exc.message, exc.details)

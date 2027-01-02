@@ -3,9 +3,24 @@
   "name": "Steam Local Library & Offline Cache Importer",
   "version": "0.1.0",
   "api_version": "2.0",
-  "description": "Offline importer for local Steam libraries (VDF/ACF manifests + librarycache landscape/portrait covers and icons).",
+  "description": "Offline importer and platform adapter for local Steam libraries (VDF/ACF manifests + librarycache landscape/portrait covers and icons + Steam launch protocol).",
+  "categories": [
+    "external_library",
+    "launch_provider"
+  ],
   "runtime": "python_inproc",
   "entrypoint": "plugin:register",
+  "platform_specs": [
+    {
+      "platform_key": "steam",
+      "display_name": "Steam",
+      "allowed_schemes": ["steam"],
+      "launch_uri_template": "steam://rungameid/{id}",
+      "store_url_template": "https://store.steampowered.com/app/{id}/",
+      "id_pattern": "^[0-9]+$",
+      "launch_label": "通过 Steam 启动"
+    }
+  ],
   "capabilities": [
     {
       "type": "importer",

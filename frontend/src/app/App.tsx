@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { BrowserRouter, NavLink, Route, Routes } from "react-router-dom";
 import { Bot, Box, Inbox, LogOut, Settings, Shield } from "lucide-react";
@@ -11,15 +11,45 @@ import { SettingsPage } from "@/features/settings/SettingsPage";
 import { CopilotDrawer } from "@/features/copilot/CopilotDrawer";
 import { Badge, Button } from "@/components/ui/primitives";
 
-function AppShell({ lanMode }: { lanMode: boolean }) {
+const ALLOWED_DP_TOKEN_PREFIX = "--dp-";
+
+export function AppShell({ lanMode }: { lanMode: boolean }) {
   const queryClient = useQueryClient();
   const [copilotOpen, setCopilotOpen] = useState(false);
+  const appliedCssTokensRef = useRef<string[]>([]);
 
   const proposalsQuery = useQuery({
     queryKey: ["proposals", "pending"],
     queryFn: () => api.listProposals("pending"),
   });
+  const appearanceQuery = useQuery({
+    queryKey: ["appearance-active"],
+    queryFn: api.getActiveAppearance,
+  });
   const pendingCount = proposalsQuery.data?.items.length ?? 0;
+
+  useEffect(() => {
+    const rootStyle = document.documentElement.style;
+    const prevKeys = appliedCssTokensRef.current;
+    for (const key of prevKeys) {
+      rootStyle.removeProperty(key);
+    }
+    const nextTokens = appearanceQuery.data?.tokens ?? {};
+    const applied: string[] = [];
+    for (const [key, val] of Object.entries(nextTokens)) {
+      if (key.startsWith(ALLOWED_DP_TOKEN_PREFIX) && typeof val === "string" && val.trim()) {
+        rootStyle.setProperty(key, val.trim());
+        applied.push(key);
+      }
+    }
+    appliedCssTokensRef.current = applied;
+    return () => {
+      for (const key of appliedCssTokensRef.current) {
+        rootStyle.removeProperty(key);
+      }
+      appliedCssTokensRef.current = [];
+    };
+  }, [appearanceQuery.data]);
 
   const handleLogout = async () => {
     await api.logout();
@@ -33,9 +63,21 @@ function AppShell({ lanMode }: { lanMode: boolean }) {
   ];
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col md:flex-row pb-16 md:pb-0">
+    <div
+      className="min-h-screen bg-slate-50 flex flex-col md:flex-row pb-16 md:pb-0"
+      style={{
+        backgroundColor: "var(--dp-bg, #f8fafc)",
+        color: "var(--dp-text, #0f172a)",
+      }}
+    >
       {/* Desktop Sidebar */}
-      <aside className="hidden md:flex md:w-60 md:flex-col border-r border-slate-200 bg-white p-4 justify-between">
+      <aside
+        className="hidden md:flex md:w-60 md:flex-col border-r border-slate-200 bg-white p-4 justify-between"
+        style={{
+          backgroundColor: "var(--dp-sidebar-bg, #ffffff)",
+          borderColor: "var(--dp-border, #e2e8f0)",
+        }}
+      >
         <div className="space-y-6">
           <div className="flex items-center gap-2.5 px-2">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-900 text-sky-400">

@@ -4,7 +4,6 @@ import { useNavigate } from "react-router-dom";
 import {
   LayoutGrid,
   Link2,
-  Network,
   Paperclip,
   Play,
   Plus,
@@ -16,20 +15,19 @@ import {
   Tag as TagIcon,
   X,
 } from "lucide-react";
-import { api, ApiError } from "@/lib/api";
+import { api, ApiError, type LaunchTargetItem } from "@/lib/api";
 import {
-  buildSteamLaunchUri,
   parseExternalRef,
   resolveCardCoverId,
+  resolvePlatformLaunch,
   type GalleryAspect,
 } from "@/lib/externalLinks";
 import { NodesTableView } from "@/features/nodes/NodesTableView";
-import { NodesGraphView } from "@/features/nodes/NodesGraphView";
 import { Badge, Button, Card, Input, Textarea } from "@/components/ui/primitives";
 
 const GALLERY_ASPECT_KEY = "deerport.gallery_aspect";
 const VIEW_MODE_KEY = "deerport.nodes_view_mode";
-type NodesViewMode = "gallery" | "table" | "graph";
+type NodesViewMode = "gallery" | "table";
 
 function loadInitialAspect(): GalleryAspect {
   try {
@@ -44,7 +42,10 @@ function loadInitialAspect(): GalleryAspect {
 function loadInitialViewMode(): NodesViewMode {
   try {
     const saved = window.localStorage.getItem(VIEW_MODE_KEY);
-    if (saved === "gallery" || saved === "table" || saved === "graph") return saved;
+    if (saved === "gallery" || saved === "table") return saved;
+    if (saved !== null) {
+      window.localStorage.setItem(VIEW_MODE_KEY, "gallery");
+    }
   } catch {
     // ignore
   }
@@ -64,8 +65,9 @@ export function NodesPage() {
   const [ratingMax, setRatingMax] = useState<string>("");
   const [galleryAspect, setGalleryAspect] = useState<GalleryAspect>(loadInitialAspect);
   const [viewMode, setViewMode] = useState<NodesViewMode>(loadInitialViewMode);
-  const [graphCenterId, setGraphCenterId] = useState<string | null>(null);
-  const [graphDepth, setGraphDepth] = useState<number>(1);
+  const [execLaunchTarget, setExecLaunchTarget] = useState<LaunchTargetItem | null>(null);
+  const [launchFeedback, setLaunchFeedback] = useState<string | null>(null);
+  const [launchError, setLaunchError] = useState<string | null>(null);
 
   const handleAspectChange = (next: GalleryAspect) => {
     setGalleryAspect(next);
@@ -103,6 +105,32 @@ export function NodesPage() {
     queryFn: api.listTags,
   });
 
+  const platformsQuery = useQuery({
+    queryKey: ["platforms"],
+    queryFn: api.listPlatforms,
+  });
+
+  const authStatusQuery = useQuery({
+    queryKey: ["auth-status"],
+    queryFn: api.getAuthStatus,
+  });
+  const hostOpenAvailable = Boolean(authStatusQuery.data?.host_open_available);
+
+  const handleConfirmExecLaunch = async () => {
+    const target = execLaunchTarget;
+    if (!target || !target.resource_id) return;
+    setExecLaunchTarget(null);
+    setLaunchFeedback(null);
+    setLaunchError(null);
+    try {
+      await api.hostOpenResource(target.resource_id, false);
+      setLaunchFeedback(`已在宿主机启动：${target.label}`);
+      setTimeout(() => setLaunchFeedback(null), 3000);
+    } catch (err) {
+      setLaunchError(err instanceof ApiError ? err.message : "宿主机启动失败");
+    }
+  };
+
   const nodesQuery = useQuery({
     queryKey: [
       "nodes",
@@ -126,36 +154,6 @@ export function NodesPage() {
         rating_max: ratingMax ? Number(ratingMax) : undefined,
         sort,
       }),
-    enabled: viewMode !== "graph",
-  });
-
-  const graphQuery = useQuery({
-    queryKey: [
-      "graph",
-      {
-        q,
-        type_key: selectedType,
-        lifecycle_state: lifecycle,
-        tag: selectedTag,
-        rating_min: ratingMin,
-        rating_max: ratingMax,
-        center_node_id: graphCenterId,
-        depth: graphDepth,
-      },
-    ],
-    queryFn: () =>
-      api.getGraph({
-        q: q.trim() || undefined,
-        type_key: selectedType || undefined,
-        lifecycle_state: lifecycle,
-        tag: selectedTag || undefined,
-        rating_min: ratingMin ? Number(ratingMin) : undefined,
-        rating_max: ratingMax ? Number(ratingMax) : undefined,
-        center_node_id: graphCenterId,
-        depth: graphDepth,
-        max_nodes: 200,
-      }),
-    enabled: viewMode === "graph",
   });
 
   const createMutation = useMutation({
@@ -189,6 +187,7 @@ export function NodesPage() {
   const schemas = schemasQuery.data?.items ?? [];
   const tags = tagsQuery.data?.items ?? [];
   const nodes = nodesQuery.data?.items ?? [];
+  const platforms = platformsQuery.data?.items ?? [];
 
   const handleCreateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -234,18 +233,6 @@ export function NodesPage() {
               }`}
             >
               <Table2 className="h-3.5 w-3.5" /> 表格
-            </button>
-            <button
-              type="button"
-              onClick={() => handleViewModeChange("graph")}
-              aria-pressed={viewMode === "graph"}
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 cursor-pointer transition ${
-                viewMode === "graph"
-                  ? "bg-slate-900 text-white"
-                  : "text-slate-600 hover:bg-slate-100"
-              }`}
-            >
-              <Network className="h-3.5 w-3.5" /> 图谱
             </button>
           </div>
           {viewMode === "gallery" && (
@@ -435,17 +422,18 @@ export function NodesPage() {
         )}
       </Card>
 
-      {/* Unified Multi-View Output: Gallery | Table | Graph */}
-      {viewMode === "graph" ? (
-        <NodesGraphView
-          graph={graphQuery.data}
-          loading={graphQuery.isLoading}
-          centerNodeId={graphCenterId}
-          depth={graphDepth}
-          onFocusNode={(nid) => setGraphCenterId(nid)}
-          onDepthChange={(d) => setGraphDepth(d)}
-        />
-      ) : nodesQuery.isLoading ? (
+      {/* Unified Dual-View Output: Gallery | Table */}
+      {launchFeedback && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700">
+          {launchFeedback}
+        </div>
+      )}
+      {launchError && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+          {launchError}
+        </div>
+      )}
+      {nodesQuery.isLoading ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {[1, 2, 3].map((i) => (
             <Card key={i} className="h-44 animate-pulse bg-slate-100" />
@@ -462,6 +450,9 @@ export function NodesPage() {
         <NodesTableView
           nodes={nodes}
           selectedSchema={schemas.find((s) => s.type_key === selectedType)}
+          platforms={platforms}
+          hostOpenAvailable={hostOpenAvailable}
+          onRequestExecLaunch={(target) => setExecLaunchTarget(target)}
           sort={sort}
           onSortChange={setSort}
         />
@@ -475,8 +466,11 @@ export function NodesPage() {
         >
           {nodes.map((node) => {
             const coverId = resolveCardCoverId(node, galleryAspect);
-            const extRef = parseExternalRef(node.properties);
-            const steamUri = buildSteamLaunchUri(extRef);
+            const effectiveLaunch = node.default_launch_target;
+            const fallbackPlatformLaunch =
+              effectiveLaunch === undefined
+                ? resolvePlatformLaunch(parseExternalRef(node.properties), platforms)
+                : null;
 
             return (
               <Card
@@ -572,22 +566,101 @@ export function NodesPage() {
                     </span>
                   </span>
                   <div className="flex items-center gap-2">
-                    {steamUri && (
+                    {effectiveLaunch ? (
+                      !effectiveLaunch.available ? (
+                        <button
+                          type="button"
+                          disabled
+                          onClick={(e) => e.stopPropagation()}
+                          title={effectiveLaunch.unavailable_reason ?? "启动目标不可用"}
+                          className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-400 cursor-not-allowed"
+                        >
+                          <Play className="h-3 w-3" /> 不可用
+                        </button>
+                      ) : effectiveLaunch.target_type === "external_uri" && effectiveLaunch.uri ? (
+                        <a
+                          href={effectiveLaunch.uri}
+                          onClick={(e) => e.stopPropagation()}
+                          className="inline-flex items-center gap-1 rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100"
+                          title={effectiveLaunch.label}
+                        >
+                          <Play className="h-3 w-3" /> 启动
+                        </a>
+                      ) : effectiveLaunch.target_type === "linked_executable" &&
+                        effectiveLaunch.resource_id ? (
+                        <button
+                          type="button"
+                          disabled={!hostOpenAvailable}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExecLaunchTarget(effectiveLaunch);
+                          }}
+                          title={
+                            hostOpenAvailable
+                              ? `启动: ${effectiveLaunch.label}`
+                              : "仅限宿主机本机启动"
+                          }
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                            hostOpenAvailable
+                              ? "bg-indigo-50 text-indigo-700 hover:bg-indigo-100 cursor-pointer"
+                              : "bg-slate-100 text-slate-400 cursor-not-allowed"
+                          }`}
+                        >
+                          <Play className="h-3 w-3" /> 启动
+                        </button>
+                      ) : null
+                    ) : fallbackPlatformLaunch ? (
                       <a
-                        href={steamUri}
+                        href={fallbackPlatformLaunch.uri}
                         onClick={(e) => e.stopPropagation()}
                         className="inline-flex items-center gap-1 rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100"
-                        title="通过 Steam 启动"
+                        title={fallbackPlatformLaunch.label}
                       >
                         <Play className="h-3 w-3" /> 启动
                       </a>
-                    )}
+                    ) : null}
                     <span>{new Date(node.updated_at_utc).toLocaleDateString()}</span>
                   </div>
                 </div>
               </Card>
             );
           })}
+        </div>
+      )}
+
+      {/* Lightweight Executable Default Launch Confirmation Modal */}
+      {execLaunchTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <Card className="w-full max-w-md p-5 space-y-4">
+            <h3 className="text-base font-semibold text-slate-900">确认启动本地默认启动项</h3>
+            <div className="space-y-1 rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-900">
+              <p>
+                启动项：<strong>{execLaunchTarget.label}</strong>
+              </p>
+              {execLaunchTarget.display_name && (
+                <p>
+                  文件名：<code>{execLaunchTarget.display_name}</code>
+                </p>
+              )}
+              {execLaunchTarget.normalized_rel_path && (
+                <p className="break-all">
+                  相对路径：
+                  <code>
+                    {execLaunchTarget.root_name ? `${execLaunchTarget.root_name}/` : ""}
+                    {execLaunchTarget.normalized_rel_path}
+                  </code>
+                </p>
+              )}
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" size="sm" onClick={() => setExecLaunchTarget(null)}>
+                取消
+              </Button>
+              <Button size="sm" onClick={() => void handleConfirmExecLaunch()}>
+                <Play className="h-3.5 w-3.5" /> 确认启动
+              </Button>
+            </div>
+          </Card>
         </div>
       )}
 

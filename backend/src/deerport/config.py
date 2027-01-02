@@ -88,6 +88,9 @@ class Settings(BaseSettings):
             return self.plugins_dir.expanduser().resolve()
         return self.resolved_data_dir() / "plugins"
 
+    def resolved_staging_plugins_dir(self) -> Path:
+        return self.resolved_data_dir() / "staging" / "plugins"
+
     def sqlalchemy_database_url(self) -> str:
         return f"sqlite:///{self.resolved_db_path().as_posix()}"
 
@@ -99,6 +102,7 @@ class Settings(BaseSettings):
             self.resolved_thumbs_dir(),
             self.resolved_host_open_cache_dir(),
             self.resolved_plugins_dir(),
+            self.resolved_staging_plugins_dir(),
         ):
             path.mkdir(parents=True, exist_ok=True)
 
